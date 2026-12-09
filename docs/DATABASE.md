@@ -2,7 +2,7 @@
 
 ## Supabase schema
 
-All application and sensitive tables live in the `youtube_manager` PostgreSQL schema. Public schema is not used for OAuth tokens or internal data. The schema must be enabled in Supabase's exposed-schema list because Edge Functions use the Supabase data API; database grants deny `anon` and `authenticated` access to the schema, and only the Edge Function service role can access it.
+All application and sensitive tables live in the `youtube_manager` PostgreSQL schema. Public schema is not used for OAuth tokens or internal data. The schema must be enabled in Supabase's exposed-schema list because the Node backend uses the Supabase data API with the service role; database grants deny `anon` and `authenticated` access to the schema.
 
 ## Tables
 
@@ -27,8 +27,9 @@ Migrations are split by data responsibility:
 - `005_youtube_manager_upload_cron.sql`
 - `006_youtube_manager_edge_function_grants.sql`
 - `007_youtube_manager_oauth_channels.sql`
+- `008_youtube_manager_channel_proxies.sql`
 
-Migration `007` adds the OAuth connection foreign key to channels and stores short-lived, single-use OAuth state hashes.
+Migration `007` adds the OAuth connection foreign key to channels and stores short-lived, single-use OAuth state hashes. Migration `008` assigns at most one unique proxy to each channel and disables the old Supabase Cron upload worker.
 
 ## Ownership model
 
@@ -38,7 +39,7 @@ Most tables store `user_id` directly or inherit it through an owned account/task
 
 ## Important indexes
 
-- Account: unique `(user_id, channel_id)`, status, and last sync time.
+- Account: unique `(user_id, channel_id)`, unique `proxy_id`, status, and last sync time.
 - Tasks: account, video, status, scheduled time, and YouTube video ID.
 - Stats: unique/lookup-friendly account plus video plus recorded time.
 - Comments: unique `(account_id, comment_id)` and video/published-time indexes.
@@ -46,4 +47,4 @@ Most tables store `user_id` directly or inherit it through an owned account/task
 
 ## Encryption
 
-Token and credential columns remain encrypted at rest using application-layer encryption. PostgreSQL does not store plaintext values. Encryption keys belong only in Supabase Edge Function secrets.
+Token and credential columns remain encrypted at rest using application-layer encryption. PostgreSQL does not store plaintext values. Encryption keys belong only in the Node backend environment.

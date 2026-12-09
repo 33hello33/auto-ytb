@@ -10,14 +10,24 @@ const oauthMessages = {
 
 export default function Accounts() {
   const [accounts, setAccounts] = useState([]);
+  const [proxies, setProxies] = useState([]);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [busyAccountId, setBusyAccountId] = useState('');
+  const [savingProxy, setSavingProxy] = useState(false);
+  const [proxyForm, setProxyForm] = useState({
+    name: '', proxyType: 'http', host: '', port: '', username: '', password: '', country: ''
+  });
 
   async function load() {
     try {
-      setAccounts(await api('/api/youtube/accounts'));
+      const [nextAccounts, nextProxies] = await Promise.all([
+        api('/api/youtube/accounts'),
+        api('/api/proxies')
+      ]);
+      setAccounts(nextAccounts);
+      setProxies(nextProxies);
       setError('');
     } catch (loadError) {
       setError(loadError.message);
@@ -70,7 +80,7 @@ export default function Accounts() {
     try {
       const result = await api(`/api/youtube/accounts/${encodeURIComponent(account.id)}/status`);
       setMessage(result.accessible
-        ? `${account.channel_title} is connected.`
+        ? `${account.channel_title} is connected${result.proxyStatus ? ' and its proxy is working' : ''}.`
         : `${account.channel_title} is not currently accessible. Reconnect Google if needed.`);
       await load();
     } catch (statusError) {
@@ -78,6 +88,52 @@ export default function Accounts() {
       await load();
     } finally {
       setBusyAccountId('');
+    }
+  }
+
+  async function saveProxy(event) {
+    event.preventDefault();
+    setSavingProxy(true);
+    setError('');
+    setMessage('');
+    try {
+      await api('/api/proxies', {
+        method: 'POST',
+        body: JSON.stringify({ ...proxyForm, port: Number(proxyForm.port) })
+      });
+      setProxyForm({ name: '', proxyType: 'http', host: '', port: '', username: '', password: '', country: '' });
+      setMessage('Proxy saved. Assign it to a channel, then use Check status to test the route.');
+      await load();
+    } catch (saveError) {
+      setError(saveError.message);
+    } finally {
+      setSavingProxy(false);
+    }
+  }
+
+  async function assignProxy(account, proxyId) {
+    setBusyAccountId(account.id);
+    setError('');
+    try {
+      await api(`/api/youtube/accounts/${encodeURIComponent(account.id)}/proxy`, {
+        method: 'POST',
+        body: JSON.stringify({ proxyId: proxyId || null })
+      });
+      setMessage(proxyId ? `Proxy assigned to ${account.channel_title}.` : `Proxy removed from ${account.channel_title}.`);
+      await load();
+    } catch (assignError) {
+      setError(assignError.message);
+    } finally {
+      setBusyAccountId('');
+    }
+  }
+
+  async function deleteProxy(proxy) {
+    try {
+      await api(`/api/proxies/${encodeURIComponent(proxy.id)}`, { method: 'DELETE' });
+      await load();
+    } catch (deleteError) {
+      setError(deleteError.message);
     }
   }
 
@@ -105,12 +161,47 @@ export default function Accounts() {
   </div></header>
     {message && <p className="success-message">{message}</p>}
     {error && <p className="error">{error}</p>}
+    <section className="panel">
+      <h2>Channel proxies</h2>
+      <p>Proxy is used by the backend for YouTube API calls and scheduled uploads after assignment. Google sign-in and the initial OAuth callback run directly, not through this proxy. Only HTTP and HTTPS proxies are supported.</p>
+      <form className="proxy-form" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 10, marginBottom: 16 }} onSubmit={saveProxy}>
+        <input required placeholder="Proxy name" value={proxyForm.name} onChange={event => setProxyForm({ ...proxyForm, name: event.target.value })} />
+        <select value={proxyForm.proxyType} onChange={event => setProxyForm({ ...proxyForm, proxyType: event.target.value })}>
+          <option value="http">HTTP</option><option value="https">HTTPS</option>
+        </select>
+        <input required placeholder="Host (e.g. proxy.example.com)" value={proxyForm.host} onChange={event => setProxyForm({ ...proxyForm, host: event.target.value })} />
+        <input required type="number" min="1" max="65535" placeholder="Port" value={proxyForm.port} onChange={event => setProxyForm({ ...proxyForm, port: event.target.value })} />
+        <input autoComplete="off" placeholder="Username (optional)" value={proxyForm.username} onChange={event => setProxyForm({ ...proxyForm, username: event.target.value })} />
+        <input autoComplete="new-password" type="password" placeholder="Password (optional)" value={proxyForm.password} onChange={event => setProxyForm({ ...proxyForm, password: event.target.value })} />
+        <input placeholder="Country (optional)" value={proxyForm.country} onChange={event => setProxyForm({ ...proxyForm, country: event.target.value })} />
+        <button disabled={savingProxy}>{savingProxy ? 'Saving…' : 'Save proxy'}</button>
+      </form>
+      {proxies.map(proxy => {
+        const assignedAccount = accounts.find(account => account.proxy_id === proxy.id);
+        return <div className="proxy-row" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, padding: '10px 0', borderTop: '1px solid #e5e7eb' }} key={proxy.id}>
+          <span><strong>{proxy.name}</strong> · {proxy.proxy_type.toUpperCase()} · {proxy.host}:{proxy.port} · {proxy.status}</span>
+          <span>{assignedAccount ? `Assigned: ${assignedAccount.channel_title}` : 'Unassigned'}</span>
+          {!assignedAccount && <button className="secondary-button" onClick={() => deleteProxy(proxy)}>Delete</button>}
+        </div>;
+      })}
+    </section>
     <section className="grid">{accounts.map(account => <article className="channel" key={account.id}>
       {account.channel_thumbnail && <img src={account.channel_thumbnail} alt="" />}
       <div className="channel-info">
         <h3>{account.channel_title}</h3>
         <p>{account.channel_id}</p>
         <span className={`status ${account.status}`}>{account.status.replaceAll('_', ' ')}</span>
+        <label className="proxy-assignment" style={{ display: 'grid', gap: 6, marginTop: 10 }}>Proxy
+          <select
+            value={account.proxy_id || ''}
+            disabled={busyAccountId === account.id}
+            onChange={event => assignProxy(account, event.target.value)}
+          >
+            <option value="">Direct (no proxy)</option>
+            {proxies.filter(proxy => !accounts.some(other => other.proxy_id === proxy.id && other.id !== account.id))
+              .map(proxy => <option key={proxy.id} value={proxy.id}>{proxy.name} · {proxy.status}</option>)}
+          </select>
+        </label>
         <div className="channel-actions" style={{ display: 'flex', gap: 8, marginTop: 10 }}>
           <button onClick={() => checkStatus(account)} disabled={busyAccountId === account.id}>Check status</button>
           <button className="secondary-button" onClick={() => remove(account)} disabled={busyAccountId === account.id}>Remove</button>

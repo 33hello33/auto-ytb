@@ -11,21 +11,19 @@ export const supabase = supabaseConfigError
   ? null
   : createClient(supabaseUrl, supabaseKey);
 
-export const apiBase = import.meta.env.VITE_SUPABASE_FUNCTION_URL
-  || (supabaseUrl ? `${supabaseUrl}/functions/v1/api` : '');
+const nodeApiBase = import.meta.env.VITE_API_BASE_URL?.trim().replace(/\/+$/, '');
+export const apiBase = nodeApiBase || (import.meta.env.DEV ? 'http://localhost:3001' : '');
 
 export async function api(path, options = {}) {
   if (!supabase || !apiBase) {
-    throw new Error(supabaseConfigError || 'Supabase API URL is not configured.');
+    throw new Error(supabaseConfigError || 'Set VITE_API_BASE_URL to the deployed Node backend URL.');
   }
 
   const { data: { session } } = await supabase.auth.getSession();
-  const functionPath = path.replace(/^\/api(?=\/|$)/, '');
-  const response = await fetch(`${apiBase}${functionPath}`, {
+  const response = await fetch(`${apiBase}${path}`, {
     ...options,
     headers: {
       'Content-Type': 'application/json',
-      apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
       ...(session ? { Authorization: `Bearer ${session.access_token}` } : {}),
       ...(options.headers || {})
     }

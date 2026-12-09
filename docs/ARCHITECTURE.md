@@ -2,9 +2,9 @@
 
 ## Repository layout
 
-- `frontend/`: React + Vite web application. Uses Supabase Auth for the browser session and calls the `api` Edge Function for sensitive operations.
-- `supabase/functions/api/`: Edge Function API, Google OAuth callback, YouTube synchronization, R2 upload signing, and token handling.
-- `supabase/functions/upload-worker/`: Edge Function worker for scheduled YouTube uploads.
+- `frontend/`: React + Vite web application. Uses Supabase Auth for browser sessions and calls the Node API.
+- `backend/`: Express API and single-instance scheduler. Handles Google OAuth, encrypted credentials, channel-specific proxy routing, and R2 uploads.
+- `supabase/functions/`: Legacy Edge Function sources; the API and upload-worker are no longer used by the app.
 - `supabase/migrations/`: Versioned PostgreSQL migrations. Application data is isolated in the `youtube_manager` schema.
 - `docs/`: Architecture and operational documentation.
 
@@ -13,27 +13,27 @@
 ```text
 Browser -> local Vite (React, localhost:5173)
         -> Supabase Auth
-        -> Supabase Edge Function API
+        -> Node API (Express)
              -> youtube_manager tables (Supabase PostgreSQL)
-             -> Google OAuth / YouTube Data APIs
+             -> Google OAuth / YouTube Data APIs via the channel's assigned proxy
              -> Cloudflare R2
-Supabase Cron -> upload-worker Edge Function -> YouTube
+Node scheduler -> YouTube uploads via the channel's assigned proxy
 ```
 
 ## Security boundaries
 
 - Browser auth uses a Supabase user session only.
-- The Edge Function verifies the Supabase JWT and resolves the authenticated user before processing requests.
-- OAuth client secret, refresh/access tokens, R2 secrets, Supabase service-role key, and encryption keys stay in Supabase Edge Function secrets.
+- The Node API verifies the Supabase JWT and resolves the authenticated user before processing requests.
+- OAuth client secret, refresh/access tokens, R2 secrets, Supabase service-role key, and encryption keys stay in the Node backend environment.
 - The OAuth table and proxy credentials are in `youtube_manager` and denied to browser roles.
-- Every account, video, task, log, proxy, and stats operation verifies ownership in the Edge Function.
+- Every account, video, task, log, proxy, and stats operation verifies ownership in the Node API.
 - RLS is enabled on every application table and rejects cross-user access.
 
 ## OAuth flow
 
-1. The frontend requests `/api/youtube/oauth/start` from the `api` Edge Function and receives a Google authorization URL.
-2. The Edge Function creates a random, one-use state value; only its hash, user ID, and ten-minute expiry are stored server-side.
-3. Google redirects to `/functions/v1/api/youtube/oauth/callback`. The Edge Function consumes the state once, exchanges the code, verifies the OpenID Connect subject, and encrypts the access and refresh tokens.
+1. The frontend requests `/api/youtube/oauth/start` from the Node API and receives a Google authorization URL.
+2. The Node API creates a random, one-use state value; only its hash, user ID, and ten-minute expiry are stored server-side.
+3. Google redirects to `/api/youtube/oauth/callback`. The Node API consumes the state once, exchanges the code, verifies the OpenID Connect subject, and encrypts the access and refresh tokens.
 4. `channels.list(mine=true)` is paginated, and every channel actually returned is upserted into `youtube_manager.yt_accounts` with its `oauth_connection_id`.
 5. One OAuth connection can therefore own multiple channel records; a user's separate Google identities are kept separate as well.
 
@@ -43,11 +43,13 @@ The Google sign-in/consent screen selects a Google identity; it is not a guarant
 
 Refreshing reuses each connection's encrypted refresh token and preserves it when Google omits a replacement. `invalid_grant` marks the connection and its channels as requiring authorization again. Channel status checks verify that the channel is still returned for that OAuth identity. Removing one channel leaves a shared connection intact; removing its final channel revokes the Google token and deletes the connection.
 
+OAuth sign-in and the initial callback run directly, before a channel/proxy association is available. After a channel is linked, its optional unique proxy is used for backend token refreshes and YouTube Data API/upload calls. Proxy credentials are encrypted and never returned to the frontend. Supported proxy protocols are HTTP and HTTPS.
+
 ## Upload flow
 
-1. The browser creates a video metadata record and receives an Edge Function-authorized R2 upload URL.
+1. The browser creates a video metadata record and receives a Node API-authorized R2 upload URL.
 2. The browser uploads the file to R2.
-3. Supabase Cron invokes `upload-worker`, which claims eligible tasks and streams the R2 object to the YouTube resumable upload API.
+3. The single Node scheduler claims eligible tasks and streams the R2 object to YouTube.
 4. Status and error information are written to upload tasks and logs.
 
 ## Analytics

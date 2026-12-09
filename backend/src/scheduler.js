@@ -1,9 +1,9 @@
-import { google } from 'googleapis';
 import { table } from './supabase.js';
 import { config } from './config.js';
 import { decryptSecret } from './crypto.js';
-import { oauthClient } from './oauth.js';
+import { oauthClient, youtubeClient } from './oauth.js';
 import { getObject } from './r2.js';
+import { proxyForAccount } from './proxy.js';
 
 async function log(task, level, message, details = {}) {
   await table('yt_upload_logs').insert({
@@ -42,12 +42,13 @@ async function processTask(task) {
   }
   if (!connection) throw new Error('OAuth connection for the selected channel is missing');
 
+  const proxy = await proxyForAccount(account, task.user_id);
   const refreshToken = decryptSecret(connection.encrypted_refresh_token);
   if (!refreshToken) throw new Error('Google refresh token is missing');
-  const client = oauthClient();
+  const client = oauthClient(proxy?.url);
   client.setCredentials({ refresh_token: refreshToken });
   const object = await getObject(video.file_path);
-  const youtube = google.youtube({ version: 'v3', auth: client });
+  const youtube = youtubeClient(client, proxy?.url);
 
   await table('yt_upload_tasks').update({ status: 'uploading', updated_at: new Date().toISOString() }).eq('id', task.id);
   await log(task, 'info', 'Starting YouTube upload');
@@ -65,6 +66,13 @@ async function processTask(task) {
   await table('yt_upload_tasks').update({
     status: 'completed', youtube_video_id: response.data.id, uploaded_at: new Date().toISOString(), updated_at: new Date().toISOString()
   }).eq('id', task.id);
+  if (proxy) {
+    const { error: proxyError } = await table('yt_proxies').update({
+      status: 'active',
+      last_checked_at: new Date().toISOString()
+    }).eq('id', proxy.id).eq('user_id', task.user_id);
+    if (proxyError) throw proxyError;
+  }
   await log(task, 'info', 'YouTube upload completed', { youtubeVideoId: response.data.id });
 }
 

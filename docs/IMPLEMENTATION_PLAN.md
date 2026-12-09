@@ -14,17 +14,17 @@
 
 ## Phase 2 — Backend core
 
-- Supabase Edge Function API and authentication.
-- Supabase JWT authentication middleware.
-- Google OAuth start/callback and token refresh.
-- Channel synchronization.
+- Node/Express API and authentication. Supabase JWT authentication middleware.
+- Google OAuth start/callback with one-use state and token refresh.
+- Channel synchronization linked to OAuth connections.
+- Per-channel HTTP/HTTPS proxy routing for backend YouTube API, token-refresh, and upload calls.
 - R2 presigned upload integration.
 - Video, proxy, task, log, and analytics endpoints.
 
 ## Phase 3 — Worker and scheduler
 
-- Supabase Cron invoking the Edge Function upload worker.
-- Execute YouTube resumable uploads.
+- Node scheduler claims eligible tasks (Supabase Cron worker disabled by migration `008`).
+- Execute YouTube resumable uploads through the channel's assigned proxy.
 - Retry failed tasks with bounded retry count.
 - Sync comments and analytics on a configurable interval.
 
@@ -32,6 +32,7 @@
 
 - Supabase sign-in.
 - Account and OAuth connection management.
+- Proxy creation, deletion, and per-channel assignment.
 - Video library and upload scheduling.
 - Task history and error logs.
 - Analytics dashboard with Recharts.
@@ -40,5 +41,5 @@
 
 - SQL migration validation.
 - Backend tests for auth ownership checks and scheduler state transitions.
-- Frontend build and Edge Function deployment smoke test.
+- Frontend build and Node backend smoke test.
 - Document production configuration and launch checklist.

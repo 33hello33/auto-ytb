@@ -1,9 +1,10 @@
 import express from 'express';
 import { google } from 'googleapis';
 import { table, requireUser } from './supabase.js';
-import { oauthClient, createOAuthState, consumeOAuthState, syncChannels, encryptedTokens } from './oauth.js';
+import { oauthClient, createOAuthState, consumeOAuthState, syncChannels, syncAccountChannel, encryptedTokens, youtubeClient } from './oauth.js';
 import { decryptSecret, encryptSecret } from './crypto.js';
 import { createUploadUrl } from './r2.js';
+import { proxyForAccount, safeProxyRecord } from './proxy.js';
 
 export const router = express.Router();
 
@@ -114,7 +115,7 @@ async function setConnectionStatus(connection, userId, status) {
   if (accountError) throw accountError;
 }
 
-async function refreshConnection(connection, userId) {
+async function refreshConnection(connection, userId, proxyUrl) {
   const refreshToken = decryptSecret(connection.encrypted_refresh_token);
   if (!refreshToken) {
     await setConnectionStatus(connection, userId, 'reauth_required');
@@ -122,7 +123,7 @@ async function refreshConnection(connection, userId) {
     error.code = 'reauth_required';
     throw error;
   }
-  const client = oauthClient();
+  const client = oauthClient(proxyUrl);
   client.setCredentials({ refresh_token: refreshToken });
   let credentials;
   try {
@@ -178,18 +179,78 @@ router.post('/api/youtube/accounts/refresh', requireUser, async (req, res, next)
     if (error) throw error;
     const results = [];
     for (const connection of connections || []) {
+      const { data: accounts, error: accountError } = await table('yt_accounts').select('*')
+        .eq('user_id', req.user.id)
+        .eq('oauth_connection_id', connection.id);
+      if (accountError) throw accountError;
+      if (!accounts?.length) {
+        results.push({ connectionId: connection.id, status: 'no_channels', channels: 0 });
+        continue;
+      }
+      const resolved = [];
+      for (const account of accounts) {
+        try {
+          resolved.push({ account, proxy: await proxyForAccount(account, req.user.id) });
+        } catch (resolutionError) {
+          resolved.push({ account, proxy: null, resolutionError });
+        }
+      }
+      const tokenProxy = resolved.find(item => item.proxy)?.proxy.url;
+      let accessToken;
       try {
-        const accessToken = await refreshConnection(connection, req.user.id);
-        const client = oauthClient();
-        client.setCredentials({ access_token: accessToken });
-        const channels = await syncChannels(req.user.id, client, connection.id);
-        results.push({ connectionId: connection.id, status: 'connected', channels: channels.length });
+        accessToken = await refreshConnection(connection, req.user.id, tokenProxy);
       } catch (error) {
         results.push({
           connectionId: connection.id,
-          status: error.code === 'reauth_required' ? 'reauth_required' : 'error'
+          status: error.code === 'reauth_required' ? 'reauth_required' : 'error',
+          channels: 0
         });
+        continue;
       }
+      const client = oauthClient();
+      client.setCredentials({ access_token: accessToken });
+      const statuses = [];
+      for (const item of resolved) {
+        const { account, proxy, resolutionError } = item;
+        if (resolutionError) {
+          statuses.push({ status: 'error', channels: 0 });
+          if (account.proxy_id) {
+            const { error: proxyError } = await table('yt_proxies').update({
+              status: 'error',
+              last_checked_at: new Date().toISOString()
+            }).eq('id', account.proxy_id).eq('user_id', req.user.id);
+            if (proxyError) throw proxyError;
+          }
+          continue;
+        }
+        try {
+          await syncAccountChannel(account, client, proxy?.url);
+          statuses.push({ status: 'connected', channels: 1 });
+          if (proxy) {
+            const { error: proxyError } = await table('yt_proxies').update({
+              status: 'active',
+              last_checked_at: new Date().toISOString()
+            }).eq('id', proxy.id).eq('user_id', req.user.id);
+            if (proxyError) throw proxyError;
+          }
+        } catch (error) {
+          statuses.push({ status: error.code === 'reauth_required' ? 'reauth_required' : 'error', channels: 0 });
+          if (proxy) {
+            const { error: proxyError } = await table('yt_proxies').update({
+              status: 'error',
+              last_checked_at: new Date().toISOString()
+            }).eq('id', proxy.id).eq('user_id', req.user.id);
+            if (proxyError) throw proxyError;
+          }
+        }
+      }
+      results.push({
+        connectionId: connection.id,
+        status: statuses.some(item => item.status === 'reauth_required') ? 'reauth_required'
+          : statuses.some(item => item.status === 'error') ? 'error'
+          : 'connected',
+        channels: statuses.filter(item => item.status === 'connected').length
+      });
     }
     res.json({ results });
   } catch (error) {
@@ -213,20 +274,33 @@ router.get('/api/youtube/accounts/:id/status', requireUser, async (req, res, nex
       if (updateError) throw updateError;
       return res.json({ status: 'reauth_required', accessible: false });
     }
-    const accessToken = await refreshConnection(connection, req.user.id);
+    const proxy = await proxyForAccount(account, req.user.id);
+    const accessToken = await refreshConnection(connection, req.user.id, proxy?.url);
     const client = oauthClient();
     client.setCredentials({ access_token: accessToken });
-    const channels = await syncChannels(req.user.id, client, connection.id);
-    const accessible = channels.some(channel => channel.id === account.channel_id);
+    const accessible = await syncAccountChannel(account, client, proxy?.url);
     const status = accessible ? 'connected' : 'access_lost';
-    const { error: updateError } = await table('yt_accounts').update({
-      status,
-      last_sync_at: accessible ? new Date().toISOString() : account.last_sync_at,
-      updated_at: new Date().toISOString()
-    }).eq('id', account.id).eq('user_id', req.user.id);
-    if (updateError) throw updateError;
-    res.json({ status, accessible });
+    if (proxy) {
+      const { error: proxyError } = await table('yt_proxies').update({
+        status: 'active',
+        last_checked_at: new Date().toISOString()
+      }).eq('id', proxy.id).eq('user_id', req.user.id);
+      if (proxyError) throw proxyError;
+    }
+    res.json({ status, accessible, proxyStatus: proxy ? 'active' : null });
   } catch (error) {
+    if (req.params.id && error.code !== 'reauth_required') {
+      const { data: account, error: accountError } = await table('yt_accounts').select('proxy_id')
+        .eq('id', req.params.id).eq('user_id', req.user.id).maybeSingle();
+      if (accountError) return next(accountError);
+      if (account?.proxy_id) {
+        const { error: proxyError } = await table('yt_proxies').update({
+          status: 'error',
+          last_checked_at: new Date().toISOString()
+        }).eq('id', account.proxy_id).eq('user_id', req.user.id);
+        if (proxyError) return next(proxyError);
+      }
+    }
     if (error.code === 'reauth_required') {
       return res.status(401).json({ status: 'reauth_required', accessible: false, error: error.message });
     }
@@ -276,6 +350,35 @@ router.delete('/api/youtube/accounts/:id', requireUser, async (req, res, next) =
       .eq('id', account.id).eq('user_id', req.user.id);
     if (deleteError) throw deleteError;
     res.json({ deleted: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/api/youtube/accounts/:id/proxy', requireUser, async (req, res, next) => {
+  try {
+    const { data: account, error: accountError } = await table('yt_accounts').select('id')
+      .eq('id', req.params.id).eq('user_id', req.user.id).maybeSingle();
+    if (accountError) throw accountError;
+    if (!account) return res.status(404).json({ error: 'Account not found' });
+    const proxyId = req.body?.proxyId || null;
+    if (proxyId) {
+      const { data: proxy, error: proxyError } = await table('yt_proxies').select('id')
+        .eq('id', proxyId).eq('user_id', req.user.id).maybeSingle();
+      if (proxyError) throw proxyError;
+      if (!proxy) return res.status(404).json({ error: 'Proxy not found' });
+      const { data: assigned, error: assignedError } = await table('yt_accounts').select('id')
+        .eq('proxy_id', proxyId).neq('id', account.id).maybeSingle();
+      if (assignedError) throw assignedError;
+      if (assigned) return res.status(409).json({ error: 'This proxy is already assigned to another channel' });
+    }
+    const { data, error } = await table('yt_accounts').update({
+      proxy_id: proxyId,
+      updated_at: new Date().toISOString()
+    }).eq('id', account.id).eq('user_id', req.user.id).select('id,proxy_id').single();
+    if (error?.code === '23505') return res.status(409).json({ error: 'This proxy is already assigned to another channel' });
+    if (error) throw error;
+    res.json(data);
   } catch (error) {
     next(error);
   }
@@ -353,12 +456,13 @@ router.post('/api/accounts/:id/sync', requireUser, async (req, res) => {
     if (accountError || !account) return res.status(404).json({ error: 'Account not found' });
     const connection = await connectionForAccount(account, req.user.id);
     if (!connection) return res.status(400).json({ error: 'OAuth connection not found' });
-    const accessToken = await refreshConnection(connection, req.user.id);
+    const proxy = await proxyForAccount(account, req.user.id);
+    const accessToken = await refreshConnection(connection, req.user.id, proxy?.url);
     const client = oauthClient();
     client.setCredentials({ access_token: accessToken });
-    await syncChannels(req.user.id, client, connection.id);
+    await syncAccountChannel(account, client, proxy?.url);
 
-    const youtube = google.youtube({ version: 'v3', auth: client });
+    const youtube = youtubeClient(client, proxy?.url);
     const channelVideos = await youtube.search.list({ forMine: true, type: ['video'], maxResults: 50, part: ['snippet'] });
     for (const item of channelVideos.data.items || []) {
       const videoId = item.id?.videoId;
@@ -417,25 +521,77 @@ router.get('/api/stats', requireUser, async (req, res) => {
   res.json(data);
 });
 
-router.post('/api/proxies', requireUser, async (req, res) => {
-  const body = req.body || {};
-  const { data, error } = await table('yt_proxies').insert({
-    user_id: req.user.id,
-    name: body.name,
-    proxy_type: body.proxyType || 'http',
-    host: body.host,
-    port: Number(body.port),
-    username_encrypted: body.username ? encryptSecret(body.username) : null,
-    password_encrypted: body.password ? encryptSecret(body.password) : null,
-    country: body.country,
-    status: body.status || 'inactive'
-  }).select('*').single();
-  if (error) return res.status(400).json({ error: error.message });
-  res.status(201).json(data);
+router.post('/api/proxies', requireUser, async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const type = String(body.proxyType || 'http').toLowerCase();
+    const port = Number(body.port);
+    if (!body.name?.trim() || !body.host?.trim() || !Number.isInteger(port) || port < 1 || port > 65535) {
+      return res.status(400).json({ error: 'Name, host, and a valid port are required' });
+    }
+    if (!['http', 'https'].includes(type)) {
+      return res.status(400).json({ error: 'Only HTTP and HTTPS proxies are supported' });
+    }
+    if (Boolean(body.username) !== Boolean(body.password)) {
+      return res.status(400).json({ error: 'Proxy username and password must both be provided' });
+    }
+    const host = body.host.trim();
+    if (!/^(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])$/.test(host)) {
+      return res.status(400).json({ error: 'Proxy host is invalid' });
+    }
+    try {
+      const parsed = new URL(`${type}://${host}:${port}`);
+      if (!parsed.hostname || parsed.port !== String(port)) throw new Error('Invalid proxy endpoint');
+    } catch {
+      return res.status(400).json({ error: 'Proxy host is invalid' });
+    }
+    const { data, error } = await table('yt_proxies').insert({
+      user_id: req.user.id,
+      name: body.name.trim(),
+      proxy_type: type,
+      host,
+      port,
+      username_encrypted: body.username ? encryptSecret(body.username) : null,
+      password_encrypted: body.password ? encryptSecret(body.password) : null,
+      country: body.country?.trim() || null,
+      status: 'inactive'
+    }).select('*').single();
+    if (error) throw error;
+    res.status(201).json(safeProxyRecord(data));
+  } catch (error) {
+    next(error);
+  }
 });
 
-router.get('/api/proxies', requireUser, async (req, res) => {
-  const { data, error } = await table('yt_proxies').select('*').eq('user_id', req.user.id).order('created_at', { ascending: false });
-  if (error) return res.status(400).json({ error: error.message });
-  res.json((data || []).map(({ username_encrypted, password_encrypted, ...proxy }) => proxy));
+router.get('/api/proxies', requireUser, async (req, res, next) => {
+  try {
+    const { data, error } = await table('yt_proxies').select('*')
+      .eq('user_id', req.user.id)
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+    res.json((data || []).map(safeProxyRecord));
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.delete('/api/proxies/:id', requireUser, async (req, res, next) => {
+  try {
+    const { data: assigned, error: assignmentError } = await table('yt_accounts').select('id')
+      .eq('proxy_id', req.params.id)
+      .eq('user_id', req.user.id)
+      .maybeSingle();
+    if (assignmentError) throw assignmentError;
+    if (assigned) return res.status(409).json({ error: 'Unassign this proxy from its channel before deleting it' });
+    const { data, error } = await table('yt_proxies').delete()
+      .eq('id', req.params.id)
+      .eq('user_id', req.user.id)
+      .select('id')
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'Proxy not found' });
+    res.json({ deleted: true });
+  } catch (error) {
+    next(error);
+  }
 });

@@ -11,7 +11,7 @@ app.use(cors({ origin: config.frontendUrl, credentials: true }));
 app.use(express.json({ limit: '2mb' }));
 app.use(router);
 app.use((error, _req, res, _next) => {
-  console.error(error);
+  console.error('Unhandled API request error');
   res.status(500).json({ error: 'Internal server error' });
 });
 
