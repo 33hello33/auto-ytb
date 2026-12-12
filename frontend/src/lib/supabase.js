@@ -27,3 +27,18 @@ export async function api(path, options = {}) {
   if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'Request failed');
   return response.json();
 }
+
+export async function authToken() {
+  if (!supabase) return '';
+  try {
+    const { data } = await supabase.auth.getSession();
+    return data?.session?.access_token || '';
+  } catch {
+    return '';
+  }
+}
+
+export function websocketUrl(path) {
+  if (!apiBase) throw new Error('Set VITE_API_BASE_URL to the deployed Node backend URL.');
+  return `${apiBase.replace(/^http/, 'ws')}${path}`;
+}

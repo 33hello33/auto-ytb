@@ -11,6 +11,8 @@ const oauthMessages = {
 export default function Accounts() {
   const [accounts, setAccounts] = useState([]);
   const [proxies, setProxies] = useState([]);
+  const [googleClients, setGoogleClients] = useState([]);
+  const [oauthClientId, setOauthClientId] = useState('');
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
@@ -22,17 +24,23 @@ export default function Accounts() {
   });
 
   async function load() {
-    try {
-      const [nextAccounts, nextProxies] = await Promise.all([
-        api('/api/youtube/accounts'),
-        api('/api/proxies')
-      ]);
-      setAccounts(nextAccounts);
-      setProxies(nextProxies);
-      setError('');
-    } catch (loadError) {
-      setError(loadError.message);
+    const results = await Promise.allSettled([
+      api('/api/youtube/accounts'),
+      api('/api/proxies'),
+      api('/api/oauth/google/clients'),
+      api('/api/config/status')
+    ]);
+    const [accountResult, proxyResult, clientResult, statusResult] = results;
+    const clientList = clientResult.status === 'fulfilled' ? clientResult.value : [];
+    setAccounts(accountResult.status === 'fulfilled' ? accountResult.value : []);
+    setProxies(proxyResult.status === 'fulfilled' ? proxyResult.value : []);
+    setGoogleClients(clientList);
+    const configStatus = statusResult.status === 'fulfilled' ? statusResult.value : null;
+    if (clientList.length && configStatus && !configStatus.googleOAuth) {
+      setOauthClientId(current => current || clientList[0].id);
     }
+    const failure = [accountResult, proxyResult].find(result => result.status === 'rejected');
+    setError(failure ? failure.reason.message : '');
   }
 
   useEffect(() => {
@@ -47,7 +55,10 @@ export default function Accounts() {
   async function connect() {
     setError('');
     try {
-      const { url } = await api('/api/youtube/oauth/start');
+      const path = oauthClientId
+        ? `/api/youtube/oauth/start?clientId=${encodeURIComponent(oauthClientId)}`
+        : '/api/youtube/oauth/start';
+      const { url } = await api(path);
       window.location.assign(url);
     } catch (connectError) {
       setError(connectError.message);
@@ -170,7 +181,16 @@ export default function Accounts() {
     }
   }
 
-  return <><header><h1>YouTube accounts</h1><div className="account-actions" style={{ display: 'flex', gap: 8 }}>
+  return <><header><h1>YouTube accounts</h1><div className="account-actions" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+    {googleClients.length > 0 && <select
+      value={oauthClientId}
+      onChange={event => setOauthClientId(event.target.value)}
+      title="Google OAuth client used for the next account"
+      style={{ padding: '8px', border: '1px solid #d1d5db', borderRadius: 8 }}
+    >
+      <option value="">Default Google OAuth</option>
+      {googleClients.map(client => <option key={client.id} value={client.id}>{client.name}</option>)}
+    </select>}
     <button onClick={refresh} disabled={refreshing}>{refreshing ? 'Refreshing…' : 'Refresh channels'}</button>
     <button onClick={connect}>Add YouTube account</button>
   </div></header>
@@ -178,11 +198,11 @@ export default function Accounts() {
     {error && <p className="error">{error}</p>}
     <section className="panel">
       <h2>Channel proxies</h2>
-      <p>Proxy is used by the backend for YouTube API calls and scheduled uploads after assignment. Google sign-in and the initial OAuth callback run directly, not through this proxy. Only HTTP and HTTPS proxies are supported.</p>
+      <p>HTTP, HTTPS, and SOCKS5 proxies are used by the backend for YouTube API calls and scheduled uploads after assignment. Google sign-in and the initial OAuth callback run directly, not through this proxy.</p>
       <form className="proxy-form" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 10, marginBottom: 16 }} onSubmit={saveProxy}>
         <input required placeholder="Proxy name" value={proxyForm.name} onChange={event => setProxyForm({ ...proxyForm, name: event.target.value })} />
         <select value={proxyForm.proxyType} onChange={event => setProxyForm({ ...proxyForm, proxyType: event.target.value })}>
-          <option value="http">HTTP</option><option value="https">HTTPS</option>
+          <option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option>
         </select>
         <input required placeholder="Host (e.g. proxy.example.com)" value={proxyForm.host} onChange={event => setProxyForm({ ...proxyForm, host: event.target.value })} />
         <input required type="number" min="1" max="65535" placeholder="Port" value={proxyForm.port} onChange={event => setProxyForm({ ...proxyForm, port: event.target.value })} />
@@ -214,7 +234,7 @@ export default function Accounts() {
           >
             <option value="">Direct (no proxy)</option>
             {proxies.filter(proxy => !accounts.some(other => other.proxy_id === proxy.id && other.id !== account.id))
-              .map(proxy => <option key={proxy.id} value={proxy.id}>{proxy.name} · {proxy.status}</option>)}
+              .map(proxy => <option key={proxy.id} value={proxy.id}>{proxy.name} · {proxy.proxy_type.toUpperCase()} · {proxy.status}</option>)}
           </select>
         </label>
         <div className="channel-actions" style={{ display: 'flex', gap: 8, marginTop: 10 }}>

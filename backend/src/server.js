@@ -7,6 +7,7 @@ import { startScheduler } from './scheduler.js';
 import { loadSettings } from './settings.js';
 import { setLocalUser } from './supabase.js';
 import { resolveLocalUser } from './localAuth.js';
+import { attachBrowserWebSocket } from './browser.js';
 
 const app = express();
 app.use(helmet());
@@ -46,6 +47,7 @@ const server = app.listen(config.port, () => {
   console.log(`Backend listening on port ${config.port}`);
   if (config.schedulerEnabled) startScheduler();
 });
+attachBrowserWebSocket(server);
 server.on('error', (error) => {
   if (error.code === 'EADDRINUSE') {
     console.error(`Port ${config.port} is already in use. Stop the other backend instance or change PORT in backend/.env.`);

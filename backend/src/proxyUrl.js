@@ -1,9 +1,9 @@
-const SUPPORTED_PROXY_TYPES = ['http', 'https'];
+const SUPPORTED_PROXY_TYPES = ['http', 'https', 'socks5'];
 
 export function normalizeProxyType(value) {
-  const type = String(value ?? 'http').toLowerCase();
+  const type = String(value ?? 'http').toLowerCase().replace(/^socks5h$/, 'socks5');
   if (!SUPPORTED_PROXY_TYPES.includes(type)) {
-    throw new Error('Only HTTP and HTTPS proxies are supported');
+    throw new Error('Only HTTP, HTTPS, and SOCKS5 proxies are supported');
   }
   return type;
 }

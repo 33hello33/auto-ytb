@@ -25,9 +25,21 @@ test('encodes proxy credentials into the URL', () => {
   assert.equal(url.port, '8443');
 });
 
+test('supports SOCKS5 proxy URLs', () => {
+  const result = buildProxyUrl({
+    proxyType: 'socks5',
+    host: 'proxy.example.com',
+    port: 1080,
+    username: 'user',
+    password: 'pass'
+  });
+  assert.equal(result.type, 'socks5');
+  assert.equal(result.url, 'socks5://user:pass@proxy.example.com:1080');
+});
+
 test('rejects unsupported proxy types', () => {
-  assert.throws(() => normalizeProxyType('socks5'), /Only HTTP and HTTPS/);
-  assert.throws(() => buildProxyUrl({ proxyType: 'socks5', host: 'h', port: 1080 }), /Only HTTP and HTTPS/);
+  assert.throws(() => normalizeProxyType('socks4'), /Only HTTP, HTTPS, and SOCKS5/);
+  assert.throws(() => buildProxyUrl({ proxyType: 'ftp', host: 'h', port: 21 }), /Only HTTP, HTTPS, and SOCKS5/);
 });
 
 test('rejects invalid ports and hosts', () => {

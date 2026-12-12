@@ -1,12 +1,21 @@
 import express from 'express';
+import { randomBytes } from 'node:crypto';
 import { google } from 'googleapis';
 import { table, requireUser } from './supabase.js';
 import { config } from './config.js';
 import { integrationStatus, settingsSnapshot, saveSettings } from './settings.js';
-import { oauthClient, createOAuthState, consumeOAuthState, syncChannels, syncAccountChannel, encryptedTokens, youtubeClient } from './oauth.js';
+import { oauthClient, createOAuthState, consumeOAuthState, syncChannels, syncAccountChannel, encryptedTokens, youtubeClient, resolveGoogleCredentials } from './oauth.js';
 import { decryptSecret, encryptSecret } from './crypto.js';
 import { createUploadUrl } from './r2.js';
-import { proxyForAccount, safeProxyRecord } from './proxy.js';
+import { proxyForAccount, proxyForId, safeProxyRecord } from './proxy.js';
+import { normalizeProxyType } from './proxyUrl.js';
+import {
+  browserStatus,
+  listBrowserSessions,
+  startBrowserSession,
+  stopBrowserSession
+} from './browser.js';
+import { createXOAuthRequest, consumeXOAuthRequest, exchangeXAuthorizationCode, fetchXMe } from './xApi.js';
 
 export const router = express.Router();
 
@@ -42,16 +51,96 @@ router.put('/api/settings', requireUser, async (req, res) => {
   }
 });
 
-router.get(['/api/oauth/google/start', '/api/youtube/oauth/start'], requireUser, async (req, res) => {
-  if (!integrationStatus().googleOAuth) {
-    return res.status(400).json({ error: 'Google OAuth is not configured. Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and GOOGLE_REDIRECT_URI in backend/.env, then restart the backend.' });
+function publicGoogleClient(client) {
+  return {
+    id: client.id,
+    name: client.name,
+    client_id: client.client_id,
+    redirect_uri: client.redirect_uri,
+    created_at: client.created_at,
+    updated_at: client.updated_at
+  };
+}
+
+function googleClientErrorHint(error) {
+  const message = error?.message || 'Request failed';
+  if (/yt_oauth_clients|google_client_id|oauth_client_id/.test(message)) {
+    return `${message}. Apply supabase/migrations/014_youtube_manager_oauth_clients.sql in the Supabase SQL Editor first.`;
   }
+  return message;
+}
+
+router.get('/api/oauth/google/clients', requireUser, async (req, res) => {
   try {
-    const client = oauthClient();
+    const { data, error } = await table('yt_oauth_clients').select('*')
+      .eq('user_id', req.user.id)
+      .order('created_at');
+    if (error) throw error;
+    res.json((data || []).map(publicGoogleClient));
+  } catch (error) {
+    res.status(400).json({ error: googleClientErrorHint(error) });
+  }
+});
+
+router.post('/api/oauth/google/clients', requireUser, async (req, res) => {
+  try {
+    const body = req.body || {};
+    if (!body.name?.trim() || !body.clientId?.trim() || !body.clientSecret?.trim()) {
+      return res.status(400).json({ error: 'Name, client ID, and client secret are required' });
+    }
+    const redirectUri = body.redirectUri?.trim() || config.googleRedirectUri;
+    if (!/^https?:\/\/\S+$/i.test(redirectUri || '')) {
+      return res.status(400).json({ error: 'Redirect URI must be an http(s) URL' });
+    }
+    const { data, error } = await table('yt_oauth_clients').insert({
+      user_id: req.user.id,
+      name: body.name.trim(),
+      client_id: body.clientId.trim(),
+      client_secret_encrypted: encryptSecret(body.clientSecret.trim()),
+      redirect_uri: redirectUri
+    }).select('*').single();
+    if (error?.code === '23505') return res.status(409).json({ error: 'This Google client ID is already added' });
+    if (error) throw error;
+    res.status(201).json(publicGoogleClient(data));
+  } catch (error) {
+    res.status(400).json({ error: googleClientErrorHint(error) });
+  }
+});
+
+router.delete('/api/oauth/google/clients/:id', requireUser, async (req, res) => {
+  try {
+    const { data: used, error: usedError } = await table('yt_oauth_connections').select('id')
+      .eq('oauth_client_id', req.params.id)
+      .eq('user_id', req.user.id)
+      .maybeSingle();
+    if (usedError) throw usedError;
+    if (used) {
+      return res.status(409).json({ error: 'This client is used by a connected Google account. Reconnect or remove those accounts before deleting it.' });
+    }
+    const { data, error } = await table('yt_oauth_clients').delete()
+      .eq('id', req.params.id).eq('user_id', req.user.id).select('id').maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'Google OAuth client not found' });
+    res.json({ deleted: true });
+  } catch (error) {
+    res.status(400).json({ error: googleClientErrorHint(error) });
+  }
+});
+
+router.get(['/api/oauth/google/start', '/api/youtube/oauth/start'], requireUser, async (req, res) => {
+  try {
+    const clientRowId = req.query.clientId ? String(req.query.clientId) : null;
+    const credentials = await resolveGoogleCredentials({ userId: req.user.id, clientRowId });
+    if (!credentials.clientId || !credentials.clientSecret) {
+      return res.status(400).json({
+        error: 'Google OAuth is not configured. Add a Google OAuth client in Settings or set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and GOOGLE_REDIRECT_URI in backend/.env.'
+      });
+    }
+    const client = oauthClient(null, credentials);
     const url = client.generateAuthUrl({
       access_type: 'offline',
       prompt: 'select_account consent',
-      state: await createOAuthState(req.user.id),
+      state: await createOAuthState(req.user.id, credentials.id || null),
       scope: [
         'openid', 'email', 'profile',
         'https://www.googleapis.com/auth/youtube.upload',
@@ -60,23 +149,32 @@ router.get(['/api/oauth/google/start', '/api/youtube/oauth/start'], requireUser,
         'https://www.googleapis.com/auth/yt-analytics.readonly'
       ]
     });
-    res.json({ url });
+    res.json({ url, clientName: credentials.name || 'Default Google OAuth' });
   } catch (error) {
-    const needsMigration = /yt_oauth_states|oauth_connection_id|schema cache/i.test(error.message || '');
+    const needsMigration = /yt_oauth_clients|google_client_id|yt_oauth_states|oauth_connection_id|schema cache/i.test(error.message || '');
     res.status(400).json({
       error: needsMigration
-        ? `${error.message}. Apply supabase/migrations/007_youtube_manager_oauth_channels.sql and 008_youtube_manager_channel_proxies.sql in the Supabase SQL Editor.`
+        ? `${error.message}. Apply supabase/migrations/014_youtube_manager_oauth_clients.sql (and earlier OAuth migrations) in the Supabase SQL Editor.`
         : error.message || 'Could not start Google sign-in'
     });
   }
 });
 
 router.get(['/api/oauth/google/callback', '/api/youtube/oauth/callback'], async (req, res) => {
+  const frontend = new URL('/accounts', config.frontendUrl);
   try {
-    const userId = await consumeOAuthState(String(req.query.state || ''));
-    if (!userId) return res.status(400).json({ error: 'Invalid OAuth state' });
-    if (req.query.error) return res.redirect(`${process.env.FRONTEND_URL || 'http://localhost:5173'}/accounts?oauth=denied`);
-    const client = oauthClient();
+    const stateRow = await consumeOAuthState(String(req.query.state || ''));
+    if (!stateRow) {
+      frontend.searchParams.set('oauth', 'failed');
+      return res.redirect(frontend.toString());
+    }
+    const { userId, googleClientId } = stateRow;
+    if (req.query.error) {
+      frontend.searchParams.set('oauth', 'denied');
+      return res.redirect(frontend.toString());
+    }
+    const credentials = await resolveGoogleCredentials({ userId, clientRowId: googleClientId });
+    const client = oauthClient(null, credentials);
     const { tokens } = await client.getToken(String(req.query.code || ''));
     client.setCredentials(tokens);
     const oauth2 = google.oauth2({ version: 'v2', auth: client });
@@ -91,7 +189,7 @@ router.get(['/api/oauth/google/callback', '/api/youtube/oauth/callback'], async 
       throw new Error('Google did not issue offline access');
     }
     const storedTokens = encryptedTokens(tokens, previousConnection?.encrypted_refresh_token);
-    const { data: connection, error } = await table('yt_oauth_connections').upsert({
+    const connectionPayload = {
       user_id: userId,
       google_subject: identity.data.id,
       encrypted_access_token: storedTokens.access,
@@ -100,7 +198,9 @@ router.get(['/api/oauth/google/callback', '/api/youtube/oauth/callback'], async 
       scopes: storedTokens.scopes,
       status: 'connected',
       updated_at: new Date().toISOString()
-    }, { onConflict: 'user_id,google_subject' }).select('id').single();
+    };
+    if (googleClientId) connectionPayload.oauth_client_id = googleClientId;
+    const { data: connection, error } = await table('yt_oauth_connections').upsert(connectionPayload, { onConflict: 'user_id,google_subject' }).select('id').single();
     if (error) throw error;
     const channels = await syncChannels(userId, client, connection.id);
     if (!channels.length) {
@@ -126,12 +226,10 @@ router.get(['/api/oauth/google/callback', '/api/youtube/oauth/callback'], async 
       }
     }
     const status = channels.length ? 'connected' : 'no_channels';
-    const frontend = new URL('/accounts', process.env.FRONTEND_URL || 'http://localhost:5173');
     frontend.searchParams.set('oauth', status);
     if (channels.length) frontend.searchParams.set('connection', connection.id);
     res.redirect(frontend.toString());
   } catch {
-    const frontend = new URL('/accounts', process.env.FRONTEND_URL || 'http://localhost:5173');
     frontend.searchParams.set('oauth', 'failed');
     res.redirect(frontend.toString());
   }
@@ -164,7 +262,8 @@ async function refreshConnection(connection, userId, proxyUrl) {
     error.code = 'reauth_required';
     throw error;
   }
-  const client = oauthClient(proxyUrl);
+  const googleCredentials = await resolveGoogleCredentials({ userId, clientRowId: connection.oauth_client_id });
+  const client = oauthClient(proxyUrl, googleCredentials);
   client.setCredentials({ refresh_token: refreshToken });
   let credentials;
   try {
@@ -248,7 +347,8 @@ router.post('/api/youtube/accounts/refresh', requireUser, async (req, res, next)
         });
         continue;
       }
-      const client = oauthClient();
+      const credentials = await resolveGoogleCredentials({ userId: req.user.id, clientRowId: connection.oauth_client_id });
+      const client = oauthClient(null, credentials);
       client.setCredentials({ access_token: accessToken });
       const statuses = [];
       for (const item of resolved) {
@@ -404,7 +504,7 @@ router.post('/api/youtube/accounts/:id/proxy', requireUser, async (req, res, nex
     if (!account) return res.status(404).json({ error: 'Account not found' });
     const proxyId = req.body?.proxyId || null;
     if (proxyId) {
-      const { data: proxy, error: proxyError } = await table('yt_proxies').select('id')
+      const { data: proxy, error: proxyError } = await table('yt_proxies').select('id,proxy_type')
         .eq('id', proxyId).eq('user_id', req.user.id).maybeSingle();
       if (proxyError) throw proxyError;
       if (!proxy) return res.status(404).json({ error: 'Proxy not found' });
@@ -800,13 +900,15 @@ router.post('/api/comments/:commentId/reply', requireUser, async (req, res) => {
 router.post('/api/proxies', requireUser, async (req, res, next) => {
   try {
     const body = req.body || {};
-    const type = String(body.proxyType || 'http').toLowerCase();
+    let type;
+    try {
+      type = normalizeProxyType(body.proxyType);
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
+    }
     const port = Number(body.port);
     if (!body.name?.trim() || !body.host?.trim() || !Number.isInteger(port) || port < 1 || port > 65535) {
       return res.status(400).json({ error: 'Name, host, and a valid port are required' });
-    }
-    if (!['http', 'https'].includes(type)) {
-      return res.status(400).json({ error: 'Only HTTP and HTTPS proxies are supported' });
     }
     if (Boolean(body.username) !== Boolean(body.password)) {
       return res.status(400).json({ error: 'Proxy username and password must both be provided' });
@@ -869,5 +971,494 @@ router.delete('/api/proxies/:id', requireUser, async (req, res, next) => {
     res.json({ deleted: true });
   } catch (error) {
     next(error);
+  }
+});
+
+function socialErrorHint(error) {
+  const message = error?.message || 'Request failed';
+  if (/yt_x_oauth_states|x_user_id|encrypted_access_token|token_expiry|yt_x_accounts\.scopes/.test(message)) {
+    return `${message}. Apply supabase/migrations/013_youtube_manager_x_oauth.sql in the Supabase SQL Editor first.`;
+  }
+  if (/yt_x_tasks/.test(message)) {
+    return `${message}. Apply supabase/migrations/012_youtube_manager_x_tasks.sql in the Supabase SQL Editor first.`;
+  }
+  if (/yt_x_accounts|yt_browser_profiles/.test(message)) {
+    return `${message}. Apply supabase/migrations/011_youtube_manager_browser_x_accounts.sql in the Supabase SQL Editor first.`;
+  }
+  return message;
+}
+
+function slugify(value) {
+  return String(value || '')
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40) || 'profile';
+}
+
+function normalizeStartUrl(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return null;
+  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) ? raw : `https://${raw}`;
+  let parsed;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    throw new Error('Start URL is invalid');
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error('Start URL must be an http(s) URL');
+  }
+  return parsed.toString();
+}
+
+function defaultStartUrl(kind) {
+  if (kind === 'x') return 'https://x.com/i/flow/login';
+  if (kind === 'generic') return 'https://www.google.com/';
+  return 'https://accounts.google.com/';
+}
+
+// ---- Live Chromium ---------------------------------------------------------
+
+router.get('/api/browser/status', requireUser, (_req, res) => res.json(browserStatus()));
+
+router.get('/api/browser/sessions', requireUser, (req, res) => {
+  res.json(listBrowserSessions(req.user.id));
+});
+
+router.post('/api/browser/sessions', requireUser, async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const profileKey = String(body.profileKey || '').trim();
+    if (!profileKey) return res.status(400).json({ error: 'profileKey is required' });
+    const startUrl = normalizeStartUrl(body.startUrl);
+    const proxy = body.proxyId ? await proxyForId(body.proxyId, req.user.id) : null;
+    const session = await startBrowserSession({
+      userId: req.user.id,
+      profileKey,
+      kind: body.kind,
+      startUrl,
+      proxy
+    });
+    res.status(201).json(session);
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
+router.post('/api/browser/sessions/:id/stop', requireUser, async (req, res, next) => {
+  try {
+    const stopped = await stopBrowserSession(req.params.id, req.user.id);
+    if (!stopped) return res.status(404).json({ error: 'Browser session not found' });
+    res.json({ stopped: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/api/browser/profiles', requireUser, async (req, res) => {
+  try {
+    const { data, error } = await table('yt_browser_profiles').select('*')
+      .eq('user_id', req.user.id)
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+    res.json(data || []);
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
+router.post('/api/browser/profiles', requireUser, async (req, res) => {
+  try {
+    const body = req.body || {};
+    if (!body.name?.trim()) return res.status(400).json({ error: 'Profile name is required' });
+    let startUrl = null;
+    try {
+      startUrl = normalizeStartUrl(body.startUrl);
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
+    }
+    if (body.proxyId) {
+      const proxy = await proxyForId(body.proxyId, req.user.id);
+      if (!proxy) return res.status(404).json({ error: 'Proxy not found' });
+    }
+    const { data, error } = await table('yt_browser_profiles').insert({
+      user_id: req.user.id,
+      name: body.name.trim(),
+      kind: body.kind || 'google',
+      profile_key: `${slugify(body.name)}-${randomBytes(3).toString('hex')}`,
+      start_url: startUrl,
+      proxy_id: body.proxyId || null,
+      notes: body.notes?.trim() || null
+    }).select('*').single();
+    if (error) throw error;
+    res.status(201).json(data);
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
+router.patch('/api/browser/profiles/:id', requireUser, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const update = { updated_at: new Date().toISOString() };
+    if (body.name !== undefined) {
+      if (!String(body.name).trim()) return res.status(400).json({ error: 'Profile name is required' });
+      update.name = String(body.name).trim();
+    }
+    if (body.kind !== undefined) update.kind = String(body.kind);
+    if (body.startUrl !== undefined) {
+      try {
+        update.start_url = normalizeStartUrl(body.startUrl);
+      } catch (error) {
+        return res.status(400).json({ error: error.message });
+      }
+    }
+    if (body.proxyId !== undefined) {
+      if (body.proxyId) await proxyForId(body.proxyId, req.user.id);
+      update.proxy_id = body.proxyId || null;
+    }
+    if (body.notes !== undefined) update.notes = body.notes?.trim() || null;
+    const { data, error } = await table('yt_browser_profiles').update(update)
+      .eq('id', req.params.id).eq('user_id', req.user.id).select('*').maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'Profile not found' });
+    res.json(data);
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
+router.delete('/api/browser/profiles/:id', requireUser, async (req, res) => {
+  try {
+    const { data, error } = await table('yt_browser_profiles').delete()
+      .eq('id', req.params.id).eq('user_id', req.user.id).select('id').maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'Profile not found' });
+    res.json({ deleted: true });
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
+// ---- X (Twitter) accounts --------------------------------------------------
+
+function publicXAccount(account) {
+  const {
+    password_encrypted,
+    email_password_encrypted,
+    encrypted_access_token,
+    encrypted_refresh_token,
+    ...safe
+  } = account;
+  return {
+    ...safe,
+    hasPassword: Boolean(password_encrypted),
+    hasEmailPassword: Boolean(email_password_encrypted),
+    connected: Boolean(encrypted_access_token),
+    hasRefreshToken: Boolean(encrypted_refresh_token)
+  };
+}
+
+function normalizeHandle(value) {
+  return String(value || '').trim().replace(/^@+/, '');
+}
+
+function xTokenFields(tokens) {
+  return {
+    encrypted_access_token: encryptSecret(tokens.access_token),
+    token_expiry: tokens.expires_in
+      ? new Date(Date.now() + Number(tokens.expires_in) * 1000).toISOString()
+      : null,
+    scopes: tokens.scope ? tokens.scope.split(' ') : []
+  };
+}
+
+async function connectXAccount({ userId, accountId, me, tokens }) {
+  const handle = me.username;
+  const fields = {
+    ...xTokenFields(tokens),
+    x_user_id: String(me.id),
+    display_name: me.name || null,
+    status: 'connected',
+    updated_at: new Date().toISOString()
+  };
+  if (handle) fields.handle = handle;
+  if (tokens.refresh_token) fields.encrypted_refresh_token = encryptSecret(tokens.refresh_token);
+
+  let target = null;
+  if (accountId) {
+    const { data, error } = await table('yt_x_accounts').select('id')
+      .eq('id', accountId).eq('user_id', userId).maybeSingle();
+    if (error) throw error;
+    if (!data) throw new Error('X account not found');
+    target = data;
+  } else {
+    const { data: rows, error } = await table('yt_x_accounts')
+      .select('id,handle,x_user_id').eq('user_id', userId);
+    if (error) throw error;
+    target = (rows || []).find(row => row.x_user_id === String(me.id)
+      || (handle && row.handle && row.handle.toLowerCase() === handle.toLowerCase())) || null;
+  }
+
+  if (target) {
+    const { data, error } = await table('yt_x_accounts').update(fields)
+      .eq('id', target.id).eq('user_id', userId).select('id,handle').maybeSingle();
+    if (error?.code === '23505') throw new Error('That X handle is already used by another account row');
+    if (error) throw error;
+    if (!data) throw new Error('X account not found');
+    return data;
+  }
+
+  const { data, error } = await table('yt_x_accounts').insert({
+    user_id: userId,
+    handle: handle || `x-${me.id}`,
+    ...fields
+  }).select('id,handle').single();
+  if (error?.code === '23505') throw new Error('That X handle is already used by another account row');
+  if (error) throw error;
+  return data;
+}
+
+router.get('/api/x/oauth/start', requireUser, async (req, res) => {
+  try {
+    if (!integrationStatus().xOAuth) {
+      return res.status(400).json({
+        error: 'X OAuth is not configured. Set X_CLIENT_ID, X_CLIENT_SECRET, and X_REDIRECT_URI in Settings (or in backend/.env and restart the backend).'
+      });
+    }
+    const accountId = req.query.accountId ? String(req.query.accountId) : null;
+    if (accountId) {
+      const { data, error } = await table('yt_x_accounts').select('id')
+        .eq('id', accountId).eq('user_id', req.user.id).maybeSingle();
+      if (error) throw error;
+      if (!data) return res.status(404).json({ error: 'X account not found' });
+    }
+    const { url } = await createXOAuthRequest({ userId: req.user.id, accountId });
+    res.json({ url });
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
+router.get('/api/x/oauth/callback', async (req, res) => {
+  const frontend = new URL('/x', config.frontendUrl);
+  try {
+    const { state, code, error: oauthError } = req.query;
+    if (oauthError) {
+      frontend.searchParams.set('xoauth', 'denied');
+      return res.redirect(frontend.toString());
+    }
+    const stateRow = await consumeXOAuthRequest(String(state || ''));
+    if (!stateRow) {
+      frontend.searchParams.set('xoauth', 'failed');
+      frontend.searchParams.set('reason', 'OAuth state is invalid or expired');
+      return res.redirect(frontend.toString());
+    }
+    if (!code) throw new Error('X did not return an authorization code');
+
+    const tokens = await exchangeXAuthorizationCode({ code: String(code), verifier: stateRow.code_verifier });
+    const me = await fetchXMe(tokens.access_token);
+    const account = await connectXAccount({
+      userId: stateRow.user_id,
+      accountId: stateRow.x_account_id,
+      me,
+      tokens
+    });
+    frontend.searchParams.set('xoauth', 'connected');
+    frontend.searchParams.set('handle', account.handle || me.username || '');
+    res.redirect(frontend.toString());
+  } catch (error) {
+    frontend.searchParams.set('xoauth', 'failed');
+    frontend.searchParams.set('reason', String(socialErrorHint(error)).slice(0, 300));
+    res.redirect(frontend.toString());
+  }
+});
+
+router.get('/api/x/accounts', requireUser, async (req, res) => {
+  try {
+    const { data, error } = await table('yt_x_accounts').select('*')
+      .eq('user_id', req.user.id)
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+    res.json((data || []).map(publicXAccount));
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
+router.post('/api/x/accounts', requireUser, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const handle = normalizeHandle(body.handle);
+    if (!handle) return res.status(400).json({ error: 'X username is required' });
+    if (handle.length > 50) return res.status(400).json({ error: 'X username is too long' });
+    if (body.proxyId) await proxyForId(body.proxyId, req.user.id);
+    const { data, error } = await table('yt_x_accounts').insert({
+      user_id: req.user.id,
+      handle,
+      email: body.email?.trim() || null,
+      display_name: body.displayName?.trim() || null,
+      password_encrypted: body.password ? encryptSecret(body.password) : null,
+      email_password_encrypted: body.emailPassword ? encryptSecret(body.emailPassword) : null,
+      proxy_id: body.proxyId || null,
+      notes: body.notes?.trim() || null,
+      status: 'active'
+    }).select('*').single();
+    if (error?.code === '23505') return res.status(409).json({ error: 'This X username already exists' });
+    if (error) throw error;
+    res.status(201).json(publicXAccount(data));
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
+router.patch('/api/x/accounts/:id', requireUser, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const update = { updated_at: new Date().toISOString() };
+    if (body.handle !== undefined) {
+      const handle = normalizeHandle(body.handle);
+      if (!handle) return res.status(400).json({ error: 'X username is required' });
+      update.handle = handle;
+    }
+    if (body.email !== undefined) update.email = body.email?.trim() || null;
+    if (body.displayName !== undefined) update.display_name = body.displayName?.trim() || null;
+    if (body.status !== undefined) update.status = String(body.status);
+    if (body.notes !== undefined) update.notes = body.notes?.trim() || null;
+    if (body.password) update.password_encrypted = encryptSecret(body.password);
+    if (body.emailPassword) update.email_password_encrypted = encryptSecret(body.emailPassword);
+    if (body.proxyId !== undefined) {
+      if (body.proxyId) await proxyForId(body.proxyId, req.user.id);
+      update.proxy_id = body.proxyId || null;
+    }
+    const { data, error } = await table('yt_x_accounts').update(update)
+      .eq('id', req.params.id).eq('user_id', req.user.id).select('*').maybeSingle();
+    if (error?.code === '23505') return res.status(409).json({ error: 'This X username already exists' });
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'X account not found' });
+    res.json(publicXAccount(data));
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
+router.delete('/api/x/accounts/:id', requireUser, async (req, res) => {
+  try {
+    const { data, error } = await table('yt_x_accounts').delete()
+      .eq('id', req.params.id).eq('user_id', req.user.id).select('id').maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'X account not found' });
+    res.json({ deleted: true });
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
+router.post('/api/x/accounts/:id/disconnect', requireUser, async (req, res) => {
+  try {
+    const { data, error } = await table('yt_x_accounts').update({
+      encrypted_access_token: null,
+      encrypted_refresh_token: null,
+      token_expiry: null,
+      x_user_id: null,
+      status: 'disconnected',
+      updated_at: new Date().toISOString()
+    }).eq('id', req.params.id).eq('user_id', req.user.id).select('id').maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'X account not found' });
+    res.json({ disconnected: true });
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
+// ---- X post tasks ----------------------------------------------------------
+
+router.get('/api/x/tasks', requireUser, async (req, res) => {
+  try {
+    const { data, error } = await table('yt_x_tasks').select('*')
+      .eq('user_id', req.user.id)
+      .order('created_at', { ascending: false })
+      .limit(200);
+    if (error) throw error;
+    res.json(data || []);
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
+router.post('/api/x/tasks', requireUser, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const accountId = body.accountId || body.xAccountId;
+    if (!accountId) return res.status(400).json({ error: 'Select an X account' });
+
+    const content = String(body.content ?? '').trim();
+    if (content.length > 25000) {
+      return res.status(400).json({ error: 'X post text is too long (maximum 25,000 characters)' });
+    }
+    const videoId = body.videoId || null;
+    if (!content && !videoId) {
+      return res.status(400).json({ error: 'Add post text or attach a video' });
+    }
+
+    const { data: account, error: accountError } = await table('yt_x_accounts').select('id,handle,encrypted_access_token')
+      .eq('id', accountId).eq('user_id', req.user.id).maybeSingle();
+    if (accountError) throw accountError;
+    if (!account) return res.status(400).json({ error: 'X account is not owned by this user' });
+    if (!account.encrypted_access_token) {
+      return res.status(400).json({ error: `X account @${account.handle} is not connected to the X API. Connect it from the X accounts tab first.` });
+    }
+
+    if (videoId) {
+      const { data: video, error: videoError } = await table('yt_videos').select('id,file_path')
+        .eq('id', videoId).eq('user_id', req.user.id).maybeSingle();
+      if (videoError) throw videoError;
+      if (!video) return res.status(400).json({ error: 'Video is not owned by this user' });
+      if (!video.file_path) {
+        return res.status(400).json({ error: 'This video has not been uploaded to storage yet' });
+      }
+    }
+
+    let scheduledAt = null;
+    if (body.scheduledAt) {
+      const parsed = new Date(body.scheduledAt);
+      if (Number.isNaN(parsed.getTime())) {
+        return res.status(400).json({ error: 'Scheduled time is invalid' });
+      }
+      scheduledAt = parsed.toISOString();
+    }
+
+    const { data, error } = await table('yt_x_tasks').insert({
+      user_id: req.user.id,
+      x_account_id: accountId,
+      content,
+      video_id: videoId,
+      scheduled_at: scheduledAt,
+      status: 'pending'
+    }).select('*').single();
+    if (error) throw error;
+    res.status(201).json(data);
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
+router.post('/api/x/tasks/:id/cancel', requireUser, async (req, res) => {
+  try {
+    const { data, error } = await table('yt_x_tasks')
+      .update({ status: 'cancelled', updated_at: new Date().toISOString() })
+      .eq('id', req.params.id)
+      .eq('user_id', req.user.id)
+      .eq('status', 'pending')
+      .select('*')
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'Pending X task not found' });
+    res.json(data);
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
   }
 });

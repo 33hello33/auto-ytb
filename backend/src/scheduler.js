@@ -1,9 +1,10 @@
 import { table } from './supabase.js';
 import { config } from './config.js';
 import { decryptSecret } from './crypto.js';
-import { oauthClient, youtubeClient } from './oauth.js';
+import { oauthClient, youtubeClient, resolveGoogleCredentials } from './oauth.js';
 import { getObject } from './r2.js';
 import { proxyForAccount } from './proxy.js';
+import { postXTask } from './xApi.js';
 
 async function log(task, level, message, details = {}) {
   await table('yt_upload_logs').insert({
@@ -45,7 +46,8 @@ async function processTask(task) {
   const proxy = await proxyForAccount(account, task.user_id);
   const refreshToken = decryptSecret(connection.encrypted_refresh_token);
   if (!refreshToken) throw new Error('Google refresh token is missing');
-  const client = oauthClient(proxy?.url);
+  const credentials = await resolveGoogleCredentials({ userId: task.user_id, clientRowId: connection.oauth_client_id });
+  const client = oauthClient(proxy?.url, credentials);
   client.setCredentials({ refresh_token: refreshToken });
   const object = await getObject(video.file_path);
   const youtube = youtubeClient(client, proxy?.url);
@@ -76,7 +78,7 @@ async function processTask(task) {
   await log(task, 'info', 'YouTube upload completed', { youtubeVideoId: response.data.id });
 }
 
-async function poll() {
+async function pollYoutubeTasks() {
   const now = new Date().toISOString();
   const { data: tasks, error } = await table('yt_upload_tasks')
     .select('*')
@@ -98,6 +100,56 @@ async function poll() {
       await log(task, 'error', 'Upload failed', { message: error.message, retryCount });
     }
   }
+}
+
+async function pollXTasks() {
+  const now = new Date().toISOString();
+  const { data: tasks, error } = await table('yt_x_tasks')
+    .select('*')
+    .eq('status', 'pending')
+    .or(`scheduled_at.is.null,scheduled_at.lte.${now}`)
+    .order('created_at', { ascending: true })
+    .limit(3);
+  if (error) throw error;
+
+  for (const task of tasks || []) {
+    const { data: claimed, error: claimError } = await table('yt_x_tasks')
+      .update({ status: 'processing', updated_at: new Date().toISOString() })
+      .eq('id', task.id)
+      .eq('status', 'pending')
+      .select('id')
+      .maybeSingle();
+    if (claimError) throw claimError;
+    if (!claimed) continue;
+
+    try {
+      await postXTask(task);
+      await table('yt_x_tasks').update({
+        status: 'completed',
+        posted_at: new Date().toISOString(),
+        last_error: null,
+        updated_at: new Date().toISOString()
+      }).eq('id', task.id);
+    } catch (error) {
+      const retryCount = Number(task.retry_count || 0) + 1;
+      await table('yt_x_tasks').update({
+        status: retryCount >= 3 ? 'failed' : 'pending',
+        retry_count: retryCount,
+        last_error: error.message,
+        updated_at: new Date().toISOString()
+      }).eq('id', task.id);
+    }
+  }
+}
+
+async function poll() {
+  await Promise.all([
+    pollYoutubeTasks(),
+    pollXTasks().catch(error => {
+      // Migration 012 may not be applied yet; keep YouTube tasks running.
+      if (!/yt_x_tasks/.test(error.message || '')) throw error;
+    })
+  ]);
 }
 
 export function startScheduler() {

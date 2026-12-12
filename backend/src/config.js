@@ -21,14 +21,19 @@ if (serviceRoleKey && serviceRoleKey.startsWith('sb_publishable_')) {
   console.warn(`SUPABASE_SERVICE_ROLE_KEY has role "${keyRole}"; use the service role key or the youtube_manager schema will reject backend queries.`);
 }
 
+const port = Number(process.env.PORT || 3001);
+
 export const config = {
-  port: Number(process.env.PORT || 3001),
+  port,
   frontendUrl: process.env.FRONTEND_URL || 'http://localhost:5173',
   supabaseUrl: process.env.SUPABASE_URL,
   supabaseServiceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY,
   googleClientId: process.env.GOOGLE_CLIENT_ID,
   googleClientSecret: process.env.GOOGLE_CLIENT_SECRET,
   googleRedirectUri: process.env.GOOGLE_REDIRECT_URI,
+  xClientId: process.env.X_CLIENT_ID,
+  xClientSecret: process.env.X_CLIENT_SECRET,
+  xRedirectUri: process.env.X_REDIRECT_URI || `http://localhost:${port}/api/x/oauth/callback`,
   encryptionKey: process.env.TOKEN_ENCRYPTION_KEY,
   r2: {
     accountId: process.env.R2_ACCOUNT_ID,

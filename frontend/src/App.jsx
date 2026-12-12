@@ -6,6 +6,8 @@ import Videos from './pages/Videos.jsx';
 import Tasks from './pages/Tasks.jsx';
 import Dashboard from './pages/Dashboard.jsx';
 import Settings from './pages/Settings.jsx';
+import Browser from './pages/Browser.jsx';
+import XAccounts from './pages/XAccounts.jsx';
 
 export default function App() {
   const [session, setSession] = useState(null);
@@ -64,6 +66,8 @@ export default function App() {
     <nav>
       <Link className={location.pathname === '/' ? 'active' : ''} to="/">Dashboard</Link>
       <Link className={location.pathname === '/accounts' ? 'active' : ''} to="/accounts">Accounts</Link>
+      <Link className={location.pathname === '/x' ? 'active' : ''} to="/x">X accounts</Link>
+      <Link className={location.pathname === '/browser' ? 'active' : ''} to="/browser">Chromium</Link>
       <Link className={location.pathname === '/videos' ? 'active' : ''} to="/videos">Video library</Link>
       <Link className={location.pathname === '/tasks' ? 'active' : ''} to="/tasks">Upload tasks</Link>
       <Link className={location.pathname === '/settings' ? 'active' : ''} to="/settings">Settings</Link>
@@ -83,6 +87,8 @@ export default function App() {
       <Routes>
         <Route path="/" element={<Dashboard />} />
         <Route path="/accounts" element={<Accounts />} />
+        <Route path="/x" element={<XAccounts />} />
+        <Route path="/browser" element={<Browser />} />
         <Route path="/videos" element={<Videos />} />
         <Route path="/tasks" element={<Tasks />} />
         <Route path="/settings" element={<Settings />} />

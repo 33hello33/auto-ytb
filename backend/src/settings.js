@@ -6,6 +6,9 @@ const envDefaults = {
   googleClientId: config.googleClientId,
   googleClientSecret: config.googleClientSecret,
   googleRedirectUri: config.googleRedirectUri,
+  xClientId: config.xClientId,
+  xClientSecret: config.xClientSecret,
+  xRedirectUri: config.xRedirectUri,
   r2AccountId: config.r2.accountId,
   r2AccessKeyId: config.r2.accessKeyId,
   r2SecretAccessKey: config.r2.secretAccessKey,
@@ -17,6 +20,9 @@ const fields = {
   googleClientId: { secret: false, apply: value => { config.googleClientId = value; } },
   googleClientSecret: { secret: true, apply: value => { config.googleClientSecret = value; } },
   googleRedirectUri: { secret: false, apply: value => { config.googleRedirectUri = value; } },
+  xClientId: { secret: false, apply: value => { config.xClientId = value; } },
+  xClientSecret: { secret: true, apply: value => { config.xClientSecret = value; } },
+  xRedirectUri: { secret: false, apply: value => { config.xRedirectUri = value; } },
   r2AccountId: { secret: false, apply: value => { config.r2.accountId = value; } },
   r2AccessKeyId: { secret: true, apply: value => { config.r2.accessKeyId = value; } },
   r2SecretAccessKey: { secret: true, apply: value => { config.r2.secretAccessKey = value; } },
@@ -32,11 +38,13 @@ export function integrationStatus() {
   return {
     supabase: isConfigured(config.supabaseUrl) && isConfigured(config.supabaseServiceRoleKey),
     googleOAuth: isConfigured(config.googleClientId) && isConfigured(config.googleClientSecret) && isConfigured(config.googleRedirectUri),
+    xOAuth: isConfigured(config.xClientId) && isConfigured(config.xClientSecret) && isConfigured(config.xRedirectUri),
     tokenEncryption: isConfigured(config.encryptionKey),
     storage: isConfigured(config.r2.accountId) && isConfigured(config.r2.accessKeyId)
       && isConfigured(config.r2.secretAccessKey) && isConfigured(config.r2.bucketName),
     scheduler: config.schedulerEnabled,
-    googleRedirectUri: isConfigured(config.googleRedirectUri) ? config.googleRedirectUri : null
+    googleRedirectUri: isConfigured(config.googleRedirectUri) ? config.googleRedirectUri : null,
+    xRedirectUri: isConfigured(config.xRedirectUri) ? config.xRedirectUri : null
   };
 }
 
@@ -45,6 +53,9 @@ export function settingsSnapshot() {
     googleClientId: isConfigured(config.googleClientId) ? config.googleClientId : '',
     googleRedirectUri: isConfigured(config.googleRedirectUri) ? config.googleRedirectUri : '',
     hasGoogleClientSecret: isConfigured(config.googleClientSecret),
+    xClientId: isConfigured(config.xClientId) ? config.xClientId : '',
+    xRedirectUri: isConfigured(config.xRedirectUri) ? config.xRedirectUri : '',
+    hasXClientSecret: isConfigured(config.xClientSecret),
     r2AccountId: isConfigured(config.r2.accountId) ? config.r2.accountId : '',
     r2BucketName: isConfigured(config.r2.bucketName) ? config.r2.bucketName : '',
     r2Region: config.r2.region || 'auto',
@@ -84,8 +95,8 @@ export async function saveSettings(body, userId) {
       removals.push(key);
       continue;
     }
-    if (key === 'googleRedirectUri' && !/^https?:\/\/\S+$/i.test(value)) {
-      throw new Error('Google redirect URI must be an http(s) URL');
+    if (['googleRedirectUri', 'xRedirectUri'].includes(key) && !/^https?:\/\/\S+$/i.test(value)) {
+      throw new Error('Redirect URIs must be http(s) URLs');
     }
     if (/^(replace|your_)/i.test(value)) {
       throw new Error(`The value for ${key} still looks like a placeholder`);
