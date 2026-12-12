@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 
 function keyFromConfig() {
-  const raw = process.env.TOKEN_ENCRYPTION_KEY || '';
-  const key = /^[a-f\d]{64}$/i.test(raw) ? Buffer.from(raw, 'hex') : Buffer.alloc(32);
+  const raw = (process.env.TOKEN_ENCRYPTION_KEY || '').trim();
   if (!raw) throw new Error('TOKEN_ENCRYPTION_KEY is required');
+  const key = /^[a-f\d]{64}$/i.test(raw) ? Buffer.from(raw, 'hex') : Buffer.from(raw, 'base64');
   if (key.length !== 32) throw new Error('TOKEN_ENCRYPTION_KEY must be 32 bytes hex/base64-compatible');
   return key;
 }

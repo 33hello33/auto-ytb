@@ -15,6 +15,7 @@ export default function Accounts() {
   const [error, setError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [busyAccountId, setBusyAccountId] = useState('');
+  const [syncingId, setSyncingId] = useState('');
   const [savingProxy, setSavingProxy] = useState(false);
   const [proxyForm, setProxyForm] = useState({
     name: '', proxyType: 'http', host: '', port: '', username: '', password: '', country: ''
@@ -88,6 +89,20 @@ export default function Accounts() {
       await load();
     } finally {
       setBusyAccountId('');
+    }
+  }
+
+  async function syncStats(account) {
+    setSyncingId(account.id);
+    setError('');
+    setMessage('');
+    try {
+      const result = await api(`/api/accounts/${encodeURIComponent(account.id)}/sync`, { method: 'POST' });
+      setMessage(result.warning || `Loaded statistics for ${result.videos ?? 0} video(s) from ${account.channel_title}.`);
+    } catch (syncError) {
+      setError(syncError.message);
+    } finally {
+      setSyncingId('');
     }
   }
 
@@ -204,6 +219,7 @@ export default function Accounts() {
         </label>
         <div className="channel-actions" style={{ display: 'flex', gap: 8, marginTop: 10 }}>
           <button onClick={() => checkStatus(account)} disabled={busyAccountId === account.id}>Check status</button>
+          <button onClick={() => syncStats(account)} disabled={syncingId === account.id || busyAccountId === account.id}>{syncingId === account.id ? 'Syncing…' : 'Sync stats'}</button>
           <button className="secondary-button" onClick={() => remove(account)} disabled={busyAccountId === account.id}>Remove</button>
         </div>
       </div>

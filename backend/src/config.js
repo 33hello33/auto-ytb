@@ -5,6 +5,22 @@ import { fileURLToPath } from 'node:url';
 const backendRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 dotenv.config({ path: resolve(backendRoot, '.env') });
 
+const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const keyRole = (() => {
+  const payload = serviceRoleKey?.split('.')[1];
+  if (!payload) return null;
+  try {
+    return JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')).role ?? null;
+  } catch {
+    return null;
+  }
+})();
+if (serviceRoleKey && serviceRoleKey.startsWith('sb_publishable_')) {
+  console.warn('SUPABASE_SERVICE_ROLE_KEY looks like a publishable key; use the service role key or the youtube_manager schema will reject backend queries.');
+} else if (keyRole && keyRole !== 'service_role') {
+  console.warn(`SUPABASE_SERVICE_ROLE_KEY has role "${keyRole}"; use the service role key or the youtube_manager schema will reject backend queries.`);
+}
+
 export const config = {
   port: Number(process.env.PORT || 3001),
   frontendUrl: process.env.FRONTEND_URL || 'http://localhost:5173',
@@ -22,5 +38,6 @@ export const config = {
     region: process.env.R2_REGION || 'auto'
   },
   schedulerEnabled: process.env.SCHEDULER_ENABLED !== 'false',
-  schedulerIntervalMs: Number(process.env.SCHEDULER_INTERVAL_MS || 30000)
+  schedulerIntervalMs: Number(process.env.SCHEDULER_INTERVAL_MS || 30000),
+  localAuth: /^(1|true|yes)$/i.test(process.env.LOCAL_AUTH || '')
 };

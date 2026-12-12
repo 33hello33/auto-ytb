@@ -1,44 +1,55 @@
 import React, { useEffect, useState } from 'react';
 import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
-import { supabase, supabaseConfigError } from './lib/supabase.js';
+import { supabase, api } from './lib/supabase.js';
 import Accounts from './pages/Accounts.jsx';
 import Videos from './pages/Videos.jsx';
 import Tasks from './pages/Tasks.jsx';
 import Dashboard from './pages/Dashboard.jsx';
+import Settings from './pages/Settings.jsx';
 
 export default function App() {
   const [session, setSession] = useState(null);
+  const [localAuth, setLocalAuth] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [email, setEmail] = useState('');
-  const [authMessage, setAuthMessage] = useState('');
   const [authError, setAuthError] = useState('');
   const location = useLocation();
 
   useEffect(() => {
-    if (!supabase) {
-      setLoading(false);
-      return undefined;
-    }
-
     let active = true;
     let subscription;
-    supabase.auth.getSession()
-      .then(({ data, error }) => {
-        if (!active) return;
-        if (error) setAuthError(error.message);
-        setSession(data?.session ?? null);
-      })
+
+    const mode = api('/api/auth/mode')
+      .then(result => Boolean(result?.localAuth))
       .catch(error => {
-        if (active) setAuthError(error.message || 'Could not check the Supabase session.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
+        if (active) setAuthError(error.message || 'Could not reach the backend.');
+        return false;
       });
 
-    const listener = supabase.auth.onAuthStateChange((_event, value) => {
-      if (active) setSession(value);
+    const current = supabase
+      ? supabase.auth.getSession()
+        .then(({ data, error }) => {
+          if (error && active) setAuthError(error.message);
+          return data?.session ?? null;
+        })
+        .catch(error => {
+          if (active) setAuthError(error.message || 'Could not check the Supabase session.');
+          return null;
+        })
+      : Promise.resolve(null);
+
+    Promise.all([mode, current]).then(([local, value]) => {
+      if (!active) return;
+      setLocalAuth(local);
+      setSession(value);
+      setLoading(false);
     });
-    subscription = listener.data?.subscription;
+
+    if (supabase) {
+      const listener = supabase.auth.onAuthStateChange((_event, value) => {
+        if (active) setSession(value);
+      });
+      subscription = listener.data?.subscription;
+    }
 
     return () => {
       active = false;
@@ -46,22 +57,7 @@ export default function App() {
     };
   }, []);
 
-  async function signIn(event) {
-    event.preventDefault();
-    if (!supabase) return;
-    setAuthError('');
-    setAuthMessage('');
-    try {
-      const { error } = await supabase.auth.signInWithOtp({
-        email,
-        options: { emailRedirectTo: window.location.origin }
-      });
-      if (error) throw error;
-      setAuthMessage('Check your email for a sign-in link.');
-    } catch (error) {
-      setAuthError(error.message || 'Could not send the sign-in link.');
-    }
-  }
+  const authenticated = Boolean(session) || localAuth;
 
   return <div className="app"><aside>
     <h2>YT Manager</h2>
@@ -70,37 +66,27 @@ export default function App() {
       <Link className={location.pathname === '/accounts' ? 'active' : ''} to="/accounts">Accounts</Link>
       <Link className={location.pathname === '/videos' ? 'active' : ''} to="/videos">Video library</Link>
       <Link className={location.pathname === '/tasks' ? 'active' : ''} to="/tasks">Upload tasks</Link>
+      <Link className={location.pathname === '/settings' ? 'active' : ''} to="/settings">Settings</Link>
     </nav>
     {session && <button className="signout" onClick={() => supabase?.auth.signOut()}>Sign out</button>}
   </aside><main className="content">
-    {(supabaseConfigError || authError || (!session && !loading)) && (
-      <section className={`connection-banner ${supabaseConfigError ? 'connection-error' : ''}`}>
+    {!loading && !authenticated && (
+      <section className="connection-banner connection-error">
         <div>
-          <strong>{supabaseConfigError ? 'Preview mode' : authError ? 'Authentication issue' : 'Not connected'}</strong>
-          <p>{supabaseConfigError || authError || 'Sign in to load your YouTube channels, videos, and upload tasks.'}</p>
+          <strong>{authError ? 'Authentication issue' : 'Not connected'}</strong>
+          <p>{authError || 'Local sign-in is off. Set LOCAL_AUTH=true in backend/.env to use this app as a single user.'}</p>
         </div>
-        {!supabaseConfigError && !session && (
-          <form className="inline-signin" onSubmit={signIn}>
-            <input
-              type="email"
-              required
-              aria-label="Email for sign-in link"
-              value={email}
-              onChange={event => setEmail(event.target.value)}
-              placeholder="you@example.com"
-            />
-            <button type="submit">Send sign-in link</button>
-          </form>
-        )}
       </section>
     )}
-    {authMessage && <p className="success-message">{authMessage}</p>}
-    {loading && <p className="loading">Checking sign-in status…</p>}
-    <Routes>
-    <Route path="/" element={<Dashboard />} />
-    <Route path="/accounts" element={<Accounts />} />
-    <Route path="/videos" element={<Videos />} />
-    <Route path="/tasks" element={<Tasks />} />
-    <Route path="*" element={<Navigate to="/" />} />
-  </Routes></main></div>;
+    {loading && <p className="loading">Checking backend status…</p>}
+    {!loading && authenticated && (
+      <Routes>
+        <Route path="/" element={<Dashboard />} />
+        <Route path="/accounts" element={<Accounts />} />
+        <Route path="/videos" element={<Videos />} />
+        <Route path="/tasks" element={<Tasks />} />
+        <Route path="/settings" element={<Settings />} />
+        <Route path="*" element={<Navigate to="/" />} />
+      </Routes>
+    )}</main></div>;
 }
