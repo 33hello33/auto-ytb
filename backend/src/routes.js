@@ -6,7 +6,7 @@ import { config } from './config.js';
 import { integrationStatus, settingsSnapshot, saveSettings } from './settings.js';
 import { oauthClient, createOAuthState, consumeOAuthState, syncChannels, syncAccountChannel, encryptedTokens, youtubeClient, resolveGoogleCredentials } from './oauth.js';
 import { decryptSecret, encryptSecret } from './crypto.js';
-import { createUploadUrl } from './r2.js';
+import { createUploadUrl, deleteObject } from './r2.js';
 import { proxyForAccount, proxyForId, safeProxyRecord } from './proxy.js';
 import { normalizeProxyType } from './proxyUrl.js';
 import {
@@ -203,6 +203,15 @@ router.get(['/api/oauth/google/callback', '/api/youtube/oauth/callback'], async 
     const { data: connection, error } = await table('yt_oauth_connections').upsert(connectionPayload, { onConflict: 'user_id,google_subject' }).select('id').single();
     if (error) throw error;
     const channels = await syncChannels(userId, client, connection.id);
+    if (identity.data.email) {
+      const { error: emailError } = await table('yt_accounts')
+        .update({ email: identity.data.email })
+        .eq('user_id', userId)
+        .eq('oauth_connection_id', connection.id)
+        .is('email', null);
+      // Migration 015 may not be applied yet; keep the OAuth result in that case.
+      if (emailError && !/email/i.test(emailError.message)) throw emailError;
+    }
     if (!channels.length) {
       const { data: linkedAccounts, error: accountError } = await table('yt_accounts')
         .select('id')
@@ -559,6 +568,23 @@ router.post('/api/videos/:id/upload-url', requireUser, async (req, res) => {
   res.json({ url, key });
 });
 
+router.delete('/api/videos/:id', requireUser, async (req, res, next) => {
+  try {
+    const { data: video, error } = await table('yt_videos').select('*').eq('id', req.params.id).eq('user_id', req.user.id).maybeSingle();
+    if (error) throw error;
+    if (!video) return res.status(404).json({ error: 'Video not found' });
+    const storageDeleted = Boolean(video.file_path) && integrationStatus().storage;
+    if (storageDeleted) {
+      await deleteObject(video.file_path);
+    }
+    const { error: deleteError } = await table('yt_videos').delete().eq('id', video.id).eq('user_id', req.user.id);
+    if (deleteError) throw deleteError;
+    res.json({ deleted: true, storageDeleted });
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.post('/api/tasks', requireUser, async (req, res) => {
   const body = req.body || {};
   const [account, video] = await Promise.all([
@@ -566,6 +592,12 @@ router.post('/api/tasks', requireUser, async (req, res) => {
     table('yt_videos').select('id').eq('id', body.videoId).eq('user_id', req.user.id).maybeSingle()
   ]);
   if (account.error || !account.data || video.error || !video.data) return res.status(400).json({ error: 'Account or video is not owned by this user' });
+  let scheduledAt = null;
+  if (body.scheduledAt) {
+    const parsed = new Date(body.scheduledAt);
+    if (Number.isNaN(parsed.getTime())) return res.status(400).json({ error: 'Scheduled time is invalid' });
+    scheduledAt = parsed.toISOString();
+  }
   const { data, error } = await table('yt_upload_tasks').insert({
     user_id: req.user.id,
     account_id: body.accountId,
@@ -574,8 +606,8 @@ router.post('/api/tasks', requireUser, async (req, res) => {
     description: body.description || '',
     tags: Array.isArray(body.tags) ? body.tags : [],
     category_id: body.categoryId || '22',
-    privacy_status: body.privacyStatus || 'private',
-    scheduled_at: body.scheduledAt || null,
+    privacy_status: body.privacyStatus || 'public',
+    scheduled_at: scheduledAt,
     status: 'pending'
   }).select('*').single();
   if (error) return res.status(400).json({ error: error.message });
@@ -604,19 +636,19 @@ function withMigrationHint(error) {
   return message;
 }
 
-router.post('/api/accounts/:id/sync', requireUser, async (req, res) => {
-  try {
-    const { data: account, error: accountError } = await table('yt_accounts').select('*').eq('id', req.params.id).eq('user_id', req.user.id).single();
-    if (accountError || !account) return res.status(404).json({ error: 'Account not found' });
-    const connection = await connectionForAccount(account, req.user.id);
-    if (!connection) return res.status(400).json({ error: 'OAuth connection not found' });
-    const proxy = await proxyForAccount(account, req.user.id);
-    const accessToken = await refreshConnection(connection, req.user.id, proxy?.url);
+const COMMENT_SCOPE = 'https://www.googleapis.com/auth/youtube.force-ssl';
+
+async function syncAccountStats(account, userId) {
+    const connection = await connectionForAccount(account, userId);
+    if (!connection) throw new Error('OAuth connection not found');
+    const proxy = await proxyForAccount(account, userId);
+    const accessToken = await refreshConnection(connection, userId, proxy?.url);
     const client = oauthClient();
     client.setCredentials({ access_token: accessToken });
     await syncAccountChannel(account, client, proxy?.url);
 
     const youtube = youtubeClient(client, proxy?.url);
+    const canReadComments = Array.isArray(connection.scopes) && connection.scopes.includes(COMMENT_SCOPE);
 
     const channelInfo = await youtube.channels.list({ part: ['contentDetails'], id: [account.channel_id] });
     const uploadsPlaylistId = channelInfo.data.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
@@ -638,7 +670,9 @@ router.post('/api/accounts/:id/sync', requireUser, async (req, res) => {
     } while (pageToken && videoIds.length < 250);
 
     let syncedVideos = 0;
-    let commentsWarning = '';
+    let commentsWarning = canReadComments
+      ? ''
+      : 'Statistics were saved, but YouTube refused comment access. Reconnect the channel from Accounts to grant the comment-permission scope.';
     for (let index = 0; index < videoIds.length; index += 50) {
       const batch = videoIds.slice(index, index + 50);
       const details = await youtube.videos.list({ id: batch, part: ['snippet', 'statistics'] });
@@ -663,7 +697,7 @@ router.post('/api/accounts/:id/sync', requireUser, async (req, res) => {
         });
         if (insertError) throw insertError;
         syncedVideos += 1;
-        try {
+        if (canReadComments) try {
           const comments = await youtube.commentThreads.list({ videoId: video.id, part: ['snippet', 'replies'], maxResults: 100, order: 'time' });
           for (const thread of comments.data.items || []) {
             const top = thread.snippet?.topLevelComment;
@@ -712,7 +746,51 @@ router.post('/api/accounts/:id/sync', requireUser, async (req, res) => {
         }
       }
     }
-    res.json({ synced: true, videos: syncedVideos, warning: commentsWarning || undefined });
+    return { videos: syncedVideos, warning: commentsWarning || undefined };
+}
+
+router.post('/api/accounts/:id/sync', requireUser, async (req, res) => {
+  try {
+    const { data: account, error: accountError } = await table('yt_accounts').select('*').eq('id', req.params.id).eq('user_id', req.user.id).single();
+    if (accountError || !account) return res.status(404).json({ error: 'Account not found' });
+    const result = await syncAccountStats(account, req.user.id);
+    res.json({ synced: true, videos: result.videos, warning: result.warning });
+  } catch (error) {
+    res.status(400).json({ error: withMigrationHint(error) });
+  }
+});
+
+router.post('/api/accounts/sync-all', requireUser, async (req, res) => {
+  try {
+    const { data: accounts, error } = await table('yt_accounts').select('*')
+      .eq('user_id', req.user.id)
+      .order('channel_title');
+    if (error) throw error;
+    const results = [];
+    for (const account of accounts || []) {
+      try {
+        const result = await syncAccountStats(account, req.user.id);
+        results.push({
+          id: account.id,
+          title: account.channel_title,
+          synced: true,
+          videos: result.videos,
+          warning: result.warning
+        });
+      } catch (error) {
+        results.push({
+          id: account.id,
+          title: account.channel_title,
+          synced: false,
+          error: withMigrationHint(error)
+        });
+      }
+    }
+    res.json({
+      results,
+      synced: results.filter(result => result.synced).length,
+      failed: results.filter(result => !result.synced).length
+    });
   } catch (error) {
     res.status(400).json({ error: withMigrationHint(error) });
   }
@@ -1460,5 +1538,148 @@ router.post('/api/x/tasks/:id/cancel', requireUser, async (req, res) => {
     res.json(data);
   } catch (error) {
     res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
+// ---- Account table (YouTube + X) -------------------------------------------
+
+const ACCOUNT_TABLE_MIGRATION = 'supabase/migrations/015_youtube_manager_account_contacts.sql';
+
+function accountTableHint(error) {
+  const message = error?.message || 'Request failed';
+  if (/is_dead|phone|email/i.test(message) && /column|schema cache/i.test(message)) {
+    return `${message}. Apply ${ACCOUNT_TABLE_MIGRATION} in the Supabase SQL Editor first.`;
+  }
+  return socialErrorHint(error);
+}
+
+async function countCompletedPosts(tableName, column, accountId, userId) {
+  const { count, error } = await table(tableName)
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', userId)
+    .eq(column, accountId)
+    .eq('status', 'completed');
+  if (error) throw error;
+  return count || 0;
+}
+
+function youtubeProfileKey(account) {
+  return `yt-${account.channel_id || account.id}`;
+}
+
+function xProfileKey(account) {
+  return `x-${String(account.handle || account.id).toLowerCase()}`;
+}
+
+function accountTableName(kind) {
+  if (kind === 'youtube') return 'yt_accounts';
+  if (kind === 'x') return 'yt_x_accounts';
+  return null;
+}
+
+async function accountForTable(kind, id, userId) {
+  const tableName = accountTableName(kind);
+  if (!tableName) return null;
+  const { data, error } = await table(tableName).select('*')
+    .eq('id', id).eq('user_id', userId).maybeSingle();
+  if (error) throw error;
+  return data ? { tableName, account: data } : null;
+}
+
+router.get('/api/accounts/overview', requireUser, async (req, res) => {
+  try {
+    const [youtubeResult, xResult] = await Promise.all([
+      table('yt_accounts').select('*').eq('user_id', req.user.id).order('created_at', { ascending: false }),
+      table('yt_x_accounts').select('*').eq('user_id', req.user.id).order('created_at', { ascending: false })
+    ]);
+    if (youtubeResult.error) throw youtubeResult.error;
+    if (xResult.error) throw xResult.error;
+    const youtubeAccounts = youtubeResult.data || [];
+    const xAccounts = xResult.data || [];
+    const [youtubePostCounts, xPostCounts] = await Promise.all([
+      Promise.all(youtubeAccounts.map(account => countCompletedPosts('yt_upload_tasks', 'account_id', account.id, req.user.id))),
+      Promise.all(xAccounts.map(account => countCompletedPosts('yt_x_tasks', 'x_account_id', account.id, req.user.id)))
+    ]);
+    res.json([
+      ...youtubeAccounts.map((account, index) => ({
+        kind: 'youtube',
+        id: account.id,
+        name: account.channel_title || account.channel_id,
+        handle: account.custom_url || account.channel_id,
+        thumbnail: account.channel_thumbnail,
+        email: account.email || '',
+        phone: account.phone || '',
+        dead: Boolean(account.is_dead),
+        status: account.status || 'disconnected',
+        proxyId: account.proxy_id || null,
+        createdAt: account.created_at,
+        posts: youtubePostCounts[index],
+        profileKey: youtubeProfileKey(account)
+      })),
+      ...xAccounts.map((account, index) => ({
+        kind: 'x',
+        id: account.id,
+        name: account.display_name || account.handle,
+        handle: `@${account.handle}`,
+        thumbnail: null,
+        email: account.email || '',
+        phone: account.phone || '',
+        dead: Boolean(account.is_dead),
+        status: account.status || 'active',
+        proxyId: account.proxy_id || null,
+        createdAt: account.created_at,
+        posts: xPostCounts[index],
+        profileKey: xProfileKey(account)
+      }))
+    ]);
+  } catch (error) {
+    res.status(400).json({ error: accountTableHint(error) });
+  }
+});
+
+router.patch('/api/accounts/overview/:kind/:id', requireUser, async (req, res) => {
+  try {
+    const found = await accountForTable(req.params.kind, req.params.id, req.user.id);
+    if (!found) return res.status(404).json({ error: 'Account not found' });
+    const body = req.body || {};
+    const update = { updated_at: new Date().toISOString() };
+    if (body.email !== undefined) update.email = String(body.email || '').trim() || null;
+    if (body.phone !== undefined) update.phone = String(body.phone || '').trim() || null;
+    if (body.dead !== undefined) update.is_dead = Boolean(body.dead);
+    if (Object.keys(update).length === 1) return res.status(400).json({ error: 'Nothing to update' });
+    const { error } = await table(found.tableName).update(update)
+      .eq('id', found.account.id).eq('user_id', req.user.id);
+    if (error) throw error;
+    res.json({ updated: true });
+  } catch (error) {
+    res.status(400).json({ error: accountTableHint(error) });
+  }
+});
+
+router.post('/api/accounts/overview/:kind/:id/open', requireUser, async (req, res) => {
+  try {
+    const found = await accountForTable(req.params.kind, req.params.id, req.user.id);
+    if (!found) return res.status(404).json({ error: 'Account not found' });
+    const { account } = found;
+    if (account.is_dead) {
+      return res.status(400).json({ error: 'This account is marked as dead. Clear the Die flag before opening Chromium.' });
+    }
+    const isYoutube = req.params.kind === 'youtube';
+    const proxy = await proxyForAccount(account, req.user.id);
+    const session = await startBrowserSession({
+      userId: req.user.id,
+      profileKey: isYoutube ? youtubeProfileKey(account) : xProfileKey(account),
+      kind: isYoutube ? 'google' : 'x',
+      startUrl: isYoutube ? 'https://www.youtube.com/' : 'https://x.com/home',
+      proxy
+    });
+    if (!isYoutube) {
+      await table('yt_x_accounts')
+        .update({ last_opened_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+        .eq('id', account.id).eq('user_id', req.user.id);
+    }
+    res.status(201).json(session);
+  } catch (error) {
+    res.status(400).json({ error: accountTableHint(error) });
   }
 });

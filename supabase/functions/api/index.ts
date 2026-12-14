@@ -9,7 +9,7 @@ import {
   createOAuthState,
   consumeOAuthState,
 } from "../_shared/common.ts";
-import { S3Client, PutObjectCommand } from "npm:@aws-sdk/client-s3";
+import { S3Client, PutObjectCommand, DeleteObjectCommand } from "npm:@aws-sdk/client-s3";
 import { getSignedUrl } from "npm:@aws-sdk/s3-request-presigner";
 
 const scopes = [
@@ -513,6 +513,26 @@ Deno.serve(async (request) => {
       return json({ url: signedUrl, key });
     }
 
+    const deleteVideoMatch = path.match(/^\/videos\/([^/]+)$/);
+    if (deleteVideoMatch && request.method === "DELETE") {
+      const { data: video, error } = await db.from("yt_videos").select("*")
+        .eq("id", deleteVideoMatch[1]).eq("user_id", userId).maybeSingle();
+      if (error) throw error;
+      if (!video) return json({ error: "Video not found" }, 404);
+      let storageDeleted = false;
+      if (video.file_path && Deno.env.get("R2_BUCKET_NAME")) {
+        await r2Client().send(new DeleteObjectCommand({
+          Bucket: required("R2_BUCKET_NAME"),
+          Key: video.file_path,
+        }));
+        storageDeleted = true;
+      }
+      const { error: deleteError } = await db.from("yt_videos").delete()
+        .eq("id", video.id).eq("user_id", userId);
+      if (deleteError) throw deleteError;
+      return json({ deleted: true, storageDeleted });
+    }
+
     if (path === "/tasks" && request.method === "GET") {
       const { data, error } = await db.from("yt_upload_tasks").select("*").eq("user_id", userId).order("created_at", { ascending: false });
       if (error) throw error;
@@ -532,7 +552,7 @@ Deno.serve(async (request) => {
         description: body.description ?? "",
         tags: Array.isArray(body.tags) ? body.tags : [],
         category_id: body.categoryId ?? "22",
-        privacy_status: body.privacyStatus ?? "private",
+        privacy_status: body.privacyStatus ?? "public",
         scheduled_at: body.scheduledAt || null,
         status: "pending",
       }).select("*").single();

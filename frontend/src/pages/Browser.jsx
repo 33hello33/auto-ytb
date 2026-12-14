@@ -41,7 +41,18 @@ export default function Browser() {
     setError(failure ? failure.reason.message : '');
   }
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    const sessionId = new URLSearchParams(window.location.search).get('session');
+    load().then(async () => {
+      if (!sessionId) return;
+      const running = await api('/api/browser/sessions').catch(() => []);
+      const match = running.find(session => session.id === sessionId);
+      if (match) {
+        setActive(match);
+        window.history.replaceState({}, '', window.location.pathname);
+      }
+    }).catch(() => {});
+  }, []);
 
   async function openProfile(profile, options = {}) {
     setBusy(profile.id);

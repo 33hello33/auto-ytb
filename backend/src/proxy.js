@@ -22,7 +22,7 @@ export async function proxyForId(proxyId, userId) {
     username,
     password
   });
-  return { id: proxy.id, url, username, password, proxyType: proxy.proxy_type };
+  return { id: proxy.id, url, username, password, proxyType: proxy.proxy_type, country: proxy.country || null };
 }
 
 export async function proxyForAccount(account, userId) {

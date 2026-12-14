@@ -1,12 +1,22 @@
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import puppeteer from 'puppeteer-core';
-import { WebSocketServer } from 'ws';
+import puppeteerCore from 'puppeteer-core';
+import { addExtra } from 'puppeteer-extra';
+import StealthPlugin from 'puppeteer-extra-plugin-stealth';
+import { WebSocket, WebSocketServer } from 'ws';
 import { config } from './config.js';
 import { supabase, getLocalUser } from './supabase.js';
 import { startSocksBridge } from './proxyBridge.js';
+
+const stealthPlugin = StealthPlugin();
+// Keep Chrome's real user agent: the override evasion can advertise a newer version than the installed browser.
+stealthPlugin.enabledEvasions.delete('user-agent-override');
+const puppeteer = addExtra(puppeteerCore);
+puppeteer.use(stealthPlugin);
 
 const backendRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const profilesRoot = join(backendRoot, '.browser-profiles');
@@ -40,6 +50,27 @@ function headlessEnabled() {
   return !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
 }
 
+// Align the browser clock with the proxy location so the profile's timezone does not contradict its IP.
+const PROXY_TIMEZONES = {
+  AE: 'Asia/Dubai', AR: 'America/Argentina/Buenos_Aires', AT: 'Europe/Vienna', AU: 'Australia/Sydney',
+  BD: 'Asia/Dhaka', BE: 'Europe/Brussels', BG: 'Europe/Sofia', BR: 'America/Sao_Paulo', CA: 'America/Toronto',
+  CH: 'Europe/Zurich', CL: 'America/Santiago', CN: 'Asia/Shanghai', CO: 'America/Bogota', CZ: 'Europe/Prague',
+  DE: 'Europe/Berlin', DK: 'Europe/Copenhagen', EC: 'America/Guayaquil', EG: 'Africa/Cairo', ES: 'Europe/Madrid',
+  FI: 'Europe/Helsinki', FR: 'Europe/Paris', GB: 'Europe/London', GR: 'Europe/Athens', HK: 'Asia/Hong_Kong',
+  HU: 'Europe/Budapest', ID: 'Asia/Jakarta', IE: 'Europe/Dublin', IL: 'Asia/Jerusalem', IN: 'Asia/Kolkata',
+  IT: 'Europe/Rome', JP: 'Asia/Tokyo', KH: 'Asia/Phnom_Penh', KR: 'Asia/Seoul', LK: 'Asia/Colombo',
+  MM: 'Asia/Yangon', MX: 'America/Mexico_City', MY: 'Asia/Kuala_Lumpur', NG: 'Africa/Lagos', NL: 'Europe/Amsterdam',
+  NO: 'Europe/Oslo', NP: 'Asia/Kathmandu', NZ: 'Pacific/Auckland', PE: 'America/Lima', PH: 'Asia/Manila',
+  PK: 'Asia/Karachi', PL: 'Europe/Warsaw', PT: 'Europe/Lisbon', RO: 'Europe/Bucharest', RU: 'Europe/Moscow',
+  SA: 'Asia/Riyadh', SE: 'Europe/Stockholm', SG: 'Asia/Singapore', TH: 'Asia/Bangkok', TR: 'Europe/Istanbul',
+  TW: 'Asia/Taipei', UA: 'Europe/Kyiv', US: 'America/New_York', UY: 'America/Montevideo', VE: 'America/Caracas',
+  VN: 'Asia/Ho_Chi_Minh', ZA: 'Africa/Johannesburg'
+};
+
+function timezoneForCountry(country) {
+  return PROXY_TIMEZONES[String(country || '').trim().toUpperCase()] || null;
+}
+
 export function browserStatus() {
   const executablePath = chromeExecutable();
   return {
@@ -48,6 +79,112 @@ export function browserStatus() {
     headless: headlessEnabled(),
     profilesRoot
   };
+}
+
+function freeLocalPort() {
+  return new Promise((resolvePort, rejectPromise) => {
+    const probe = createServer();
+    probe.once('error', rejectPromise);
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address();
+      probe.close(() => resolvePort(port));
+    });
+  });
+}
+
+async function waitForDevtools(port, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = new Error(`Chrome did not open its debugging port ${port}`);
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/json/version`);
+      if (response.ok) return response.json();
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 250));
+  }
+  throw lastError;
+}
+
+// A Chrome window outlives a backend restart, so remember its DevTools port and re-attach
+// instead of failing to launch a second instance on the same profile folder.
+function readDevtoolsPort(portFile) {
+  try {
+    return Number(readFileSync(portFile, 'utf8').trim()) || null;
+  } catch {
+    return null;
+  }
+}
+
+async function adoptBrowser(port, defaultViewport) {
+  if (!port) return null;
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/json/version`);
+    if (!response.ok) return null;
+    const version = await response.json();
+    if (!/Chrome\//.test(version['User-Agent'] || '')) return null;
+    const browser = await puppeteer.connect({ browserURL: `http://127.0.0.1:${port}`, defaultViewport });
+    if ((await browser.pages()).length > 0) return browser;
+    browser.disconnect();
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// Closing an attached browser over CDP works even when this process did not spawn it.
+function closeChromeByPort(port) {
+  if (!port) return Promise.resolve();
+  return new Promise(resolvePromise => {
+    let socket = null;
+    let settled = false;
+    let watchdog = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(watchdog);
+      try { socket?.terminate(); } catch { /* ignore */ }
+      resolvePromise();
+    };
+    watchdog = setTimeout(finish, 5000);
+    fetch(`http://127.0.0.1:${port}/json/version`)
+      .then(response => (response.ok ? response.json() : null))
+      .then(version => {
+        if (!version?.webSocketDebuggerUrl) return finish();
+        socket = new WebSocket(version.webSocketDebuggerUrl);
+        socket.once('open', () => {
+          socket.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
+          setTimeout(finish, 300);
+        });
+        socket.once('error', finish);
+      })
+      .catch(finish);
+  });
+}
+
+async function waitForChromeExit(port, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/json/version`);
+      if (!response.ok) return;
+    } catch {
+      return;
+    }
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 250));
+  }
+}
+
+function stopChrome(chrome) {
+  if (!chrome?.pid || chrome.exitCode !== null || chrome.signalCode !== null) return;
+  try {
+    if (process.platform === 'win32') {
+      spawn('taskkill', ['/PID', String(chrome.pid), '/T', '/F'], { stdio: 'ignore' }).on('error', () => {});
+    } else {
+      chrome.kill('SIGKILL');
+    }
+  } catch { /* ignore */ }
 }
 
 function safeSegment(value) {
@@ -127,34 +264,79 @@ export async function startBrowserSession({ userId, profileKey, startUrl, kind, 
     } else {
       args.push(`--proxy-server=${scheme}://${parsed.hostname}:${parsed.port}`);
     }
-    args.push('--proxy-bypass-list=<-loopback>');
+    // Do not add --host-resolver-rules: Chrome shows an "unsupported command-line flag"
+    // infobar for it, and DNS is already resolved at the proxy (CONNECT hostnames for
+    // HTTP(S) proxies, remote SOCKS5 resolution in the local bridge).
+    args.push(
+      '--proxy-bypass-list=<-loopback>',
+      // Stop WebRTC from sending traffic around the proxy.
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--webrtc-ip-handling-policy=disable_non_proxied_udp'
+    );
   }
 
-  let browser;
-  try {
-    browser = await puppeteer.launch({
-      executablePath,
-      headless: headlessEnabled(),
-      userDataDir,
-      args,
-      defaultViewport: { width: 1280, height: 800, deviceScaleFactor: 1 },
-      ignoreDefaultArgs: ['--enable-automation']
-    });
-  } catch (error) {
-    await bridge?.close();
-    throw new Error(
-      `Could not launch Chrome (${error.message}). Close any Chrome window using this profile folder and try again.`
-    );
+  const defaultViewport = { width: 1280, height: 800, deviceScaleFactor: 1 };
+  const portFile = join(userDataDir, 'devtools-port');
+  let chrome = null;
+  const savedPort = readDevtoolsPort(portFile);
+  let browser = await adoptBrowser(savedPort, defaultViewport);
+  let debugPort = browser ? savedPort : null;
+  let adopted = Boolean(browser);
+
+  if (adopted && proxy?.url && new URL(proxy.url).protocol === 'socks5:') {
+    // The local SOCKS bridge died with the previous backend process, so this window can no
+    // longer reach the network. Cookies are kept in the profile, so relaunch instead.
+    await closeChromeByPort(debugPort);
+    try { browser.disconnect(); } catch { /* ignore */ }
+    await waitForChromeExit(debugPort);
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 500));
+    browser = null;
+    adopted = false;
+  }
+
+  if (!browser) {
+    rmSync(portFile, { force: true });
+    debugPort = await freeLocalPort();
+    const launchArgs = [
+      ...args,
+      `--user-data-dir=${userDataDir}`,
+      `--remote-debugging-port=${debugPort}`,
+      '--remote-allow-origins=*'
+    ];
+    if (headlessEnabled()) launchArgs.push('--headless=new');
+
+    // Launch Chrome directly and attach over CDP instead of using puppeteer.launch().
+    // Chrome started by an automation launcher advertises automation switches, and Google
+    // rejects the sign-in with "This browser or app may not be secure". A plain launch keeps
+    // the window identical to a normal Chrome while the app still drives and streams it.
+    try {
+      chrome = spawn(executablePath, launchArgs, { stdio: 'ignore' });
+      chrome.on('error', () => {});
+      writeFileSync(portFile, String(debugPort));
+      await waitForDevtools(debugPort, 30000);
+      browser = await puppeteer.connect({ browserURL: `http://127.0.0.1:${debugPort}`, defaultViewport });
+    } catch (error) {
+      stopChrome(chrome);
+      rmSync(portFile, { force: true });
+      await bridge?.close();
+      throw new Error(
+        `Could not launch Chrome (${error.message}). Close any Chrome window using this profile folder and try again.`
+      );
+    }
   }
 
   const pages = await browser.pages();
   const page = pages[0] || await browser.newPage();
+  if (!adopted) await page.setViewport(defaultViewport).catch(() => {});
 
   if (proxy?.username && !bridge) {
     try {
       await page.authenticate({ username: proxy.username, password: proxy.password });
     } catch (error) {
       await browser.close().catch(() => {});
+      stopChrome(chrome);
+      await closeChromeByPort(debugPort);
+      rmSync(portFile, { force: true });
       await bridge?.close();
       throw new Error(`Could not apply proxy credentials: ${error.message}`);
     }
@@ -167,6 +349,9 @@ export async function startBrowserSession({ userId, profileKey, startUrl, kind, 
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
   }).catch(() => {});
 
+  const timezone = timezoneForCountry(proxy?.country);
+  if (timezone) await page.emulateTimezone(timezone).catch(() => {});
+
   const session = {
     id: `b${randomUUID()}`,
     userId,
@@ -174,7 +359,10 @@ export async function startBrowserSession({ userId, profileKey, startUrl, kind, 
     profileKey: key,
     proxyId: proxy?.id || null,
     browser,
+    chrome,
     bridge,
+    debugPort,
+    portFile,
     page,
     cdp: null,
     clients: new Set(),
@@ -228,8 +416,11 @@ export async function startBrowserSession({ userId, profileKey, startUrl, kind, 
 
   page.bringToFront().catch(() => {});
 
-  const target = startUrl || 'https://accounts.google.com/';
-  page.goto(target, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+  // A re-attached window is kept on whatever page the user was last on.
+  if (!adopted) {
+    const target = startUrl || 'https://accounts.google.com/';
+    page.goto(target, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+  }
 
   return publicSession(session);
 }
@@ -256,6 +447,11 @@ async function closeSession(session) {
       new Promise(resolvePromise => setTimeout(resolvePromise, 5000))
     ]);
   } catch { /* ignore */ }
+  // browser.close() does not stop a browser we attached to, so close it over CDP and
+  // also kill the process we spawned.
+  await closeChromeByPort(session.debugPort);
+  stopChrome(session.chrome);
+  try { session.portFile && rmSync(session.portFile, { force: true }); } catch { /* ignore */ }
   try {
     await session.bridge?.close();
   } catch { /* ignore */ }
@@ -270,6 +466,8 @@ function cleanupSession(session, reason) {
     try { client.close(); } catch { /* ignore */ }
   }
   session.clients.clear();
+  stopChrome(session.chrome);
+  try { session.portFile && rmSync(session.portFile, { force: true }); } catch { /* ignore */ }
   session.bridge?.close().catch(() => {});
 }
 

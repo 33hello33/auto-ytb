@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../lib/supabase.js';
 
-const EMPTY_YOUTUBE = { accountId: '', videoId: '', title: '', scheduledAt: '', privacyStatus: 'private' };
+const EMPTY_YOUTUBE = { accountId: '', videoId: '', title: '', scheduledAt: '' };
 const EMPTY_X = { accountId: '', videoId: '', content: '', scheduledAt: '' };
 
 function previewText(task) {
@@ -69,7 +69,10 @@ export default function Tasks() {
     try {
       await api('/api/tasks', {
         method: 'POST',
-        body: JSON.stringify({ ...ytForm, scheduledAt: ytForm.scheduledAt || null })
+        body: JSON.stringify({
+          ...ytForm,
+          scheduledAt: ytForm.scheduledAt ? new Date(ytForm.scheduledAt).toISOString() : null
+        })
       });
       setYtForm(EMPTY_YOUTUBE);
       setNotice({ type: 'success', text: 'YouTube upload task created.' });
@@ -96,7 +99,7 @@ export default function Tasks() {
           accountId: xForm.accountId,
           content: xForm.content,
           videoId: xForm.videoId || null,
-          scheduledAt: xForm.scheduledAt || null
+          scheduledAt: xForm.scheduledAt ? new Date(xForm.scheduledAt).toISOString() : null
         })
       });
       setXForm(EMPTY_X);
@@ -148,11 +151,7 @@ export default function Tasks() {
         </select>
         <input required placeholder="YouTube title" value={ytForm.title} onChange={event => setYtForm({ ...ytForm, title: event.target.value })} />
         <input type="datetime-local" value={ytForm.scheduledAt} onChange={event => setYtForm({ ...ytForm, scheduledAt: event.target.value })} />
-        <select value={ytForm.privacyStatus} onChange={event => setYtForm({ ...ytForm, privacyStatus: event.target.value })}>
-          <option value="private">Private</option>
-          <option value="unlisted">Unlisted</option>
-          <option value="public">Public</option>
-        </select>
+        <p className="form-note">Công khai ngay khi đăng · Không dành cho trẻ em. Giới hạn 18+ (age restriction) phải bật thủ công trong YouTube Studio vì API không hỗ trợ.</p>
         <button disabled={saving}>{saving ? 'Creating…' : 'Create task'}</button>
       </form> : <form className="form" onSubmit={submitX}>
         <select required value={xForm.accountId} onChange={event => setXForm({ ...xForm, accountId: event.target.value })}>

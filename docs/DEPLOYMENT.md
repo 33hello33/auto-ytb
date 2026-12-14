@@ -67,7 +67,7 @@ The app's **Settings** page reports which backend integrations are configured (S
 
 Optionally set `SETTINGS_ADMIN_EMAILS` to a comma-separated allowlist; when it is set, only those signed-in users can change integration settings.
 
-After adding a YouTube account, use **Sync stats** on the Accounts page to fetch video statistics and comments for that channel; the Dashboard reads them from `/api/stats`.
+After adding a YouTube account, use **Sync stats** on the Accounts page to fetch video statistics and comments for that channel; the Dashboard reads them from `/api/stats`. The Dashboard's **Sync tất cả kênh** button (`POST /api/accounts/sync-all`) syncs every channel sequentially and lists per-channel failures and warnings. Channels authorized before the `youtube.force-ssl` scope was added skip comment fetching and return a warning; reconnect them from Accounts to grant comment access.
 
 ## Live Chromium (Google/Gmail)
 
@@ -77,7 +77,27 @@ The **Chromium** tab runs a real Chrome/Chromium instance on the backend machine
 - Assign a proxy (HTTP, HTTPS, or SOCKS5) to a profile to route the whole browser through it. With credentials, the backend answers the proxy authentication challenge automatically.
 - `BROWSER_HEADLESS=true` hides the desktop window; the default is a visible Chrome window on desktop OSes, which is less likely to be rejected by Google sign-in.
 - Stop a session from the tab when finished; the profile folder remains for next time.
+- Chrome is started as a normal browser process and the backend attaches over the DevTools protocol (`--remote-debugging-port`) instead of using `puppeteer.launch()`. Google rejects sign-in from launcher-started browsers with "This browser or app may not be secure"; a plain launch avoids those automation switches. `puppeteer-extra`'s stealth plugin still masks `navigator.webdriver` and other markers.
+- If a sign-in is still rejected, close the Chrome window for that profile, try a different proxy exit IP, and retry. Google can also reject a profile based on the proxy IP or repeated failed attempts, which the app cannot override.
+- When a proxy is assigned, target hostnames are resolved at the proxy: HTTP(S) proxies receive the hostname in `CONNECT`, and the SOCKS5 bridge resolves remotely, so Chrome never performs a local lookup. WebRTC is limited to proxied UDP (`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`), so the real IP does not leak. `--host-resolver-rules` is deliberately not used because Chrome shows an "unsupported command-line flag" infobar for it, which also makes Google sign-in more likely to be rejected. HTTP(S) and SOCKS5 credentials are terminated by the local bridge in `backend/src/proxyBridge.js`, so Chrome never receives them.
+- When the proxy has a country set, the profile's timezone is aligned with that country so the clock matches the exit IP.
 - The live browser is powerful: anyone who can reach the API can drive it. Keep `LOCAL_AUTH` on a trusted machine only and never expose the backend publicly without authentication.
+
+## Account table
+
+The **Bảng tài khoản** tab lists every YouTube channel and X account in one table: nick, email, phone, die flag, date added, published post count, and a **Mở Chromium** button.
+
+- Email and phone save inline (blur or Enter). Google sign-in fills the email for newly connected channels; existing rows can be edited.
+- **Die** marks an account as unusable. The Chromium button refuses to open a dead account until the flag is cleared.
+- Published counts come from completed YouTube upload tasks and completed X post tasks.
+- **Mở Chromium** reuses the account's persistent profile (`yt-<channel_id>` / `x-<handle>`) with its assigned proxy and opens the Chromium tab attached to that session.
+- Apply migration `015` before using this tab.
+
+## YouTube uploads
+
+Every YouTube upload task publishes with `privacyStatus: public` and no `publishAt`, so the video goes live immediately, and with `selfDeclaredMadeForKids: false` ("Không, nội dung này không dành cho trẻ em").
+
+The YouTube Data API does not expose the Studio-only **18+ age restriction** (`contentDetails.contentRating.ytRating`) or an instant premiere: `contentDetails` is not writable in `videos.insert`/`videos.update`, and premieres are live broadcasts. Set the age restriction per video in YouTube Studio after the upload (or automate Studio through a signed-in Chromium profile).
 
 ## X accounts and X OAuth
 

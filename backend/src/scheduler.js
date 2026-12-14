@@ -60,7 +60,12 @@ async function processTask(task) {
     notifySubscribers: false,
     requestBody: {
       snippet: { title: task.title, description: task.description || '', tags: task.tags || [], categoryId: task.category_id || '22' },
-      status: { privacyStatus: task.privacy_status }
+      // Publish immediately as public and not made for kids. YouTube decides age
+      // restrictions itself; the Data API cannot set ytRating on upload.
+      status: {
+        privacyStatus: 'public',
+        selfDeclaredMadeForKids: false
+      }
     },
     media: { mimeType: video.mime_type || 'video/*', body: object.Body }
   });

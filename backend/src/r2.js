@@ -1,4 +1,4 @@
-import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { config } from './config.js';
 
@@ -20,4 +20,8 @@ export async function createUploadUrl(key, contentType) {
 
 export async function getObject(key) {
   return r2Client().send(new GetObjectCommand({ Bucket: config.r2.bucketName, Key: key }));
+}
+
+export async function deleteObject(key) {
+  return r2Client().send(new DeleteObjectCommand({ Bucket: config.r2.bucketName, Key: key }));
 }

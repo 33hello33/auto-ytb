@@ -8,6 +8,7 @@ import Dashboard from './pages/Dashboard.jsx';
 import Settings from './pages/Settings.jsx';
 import Browser from './pages/Browser.jsx';
 import XAccounts from './pages/XAccounts.jsx';
+import AccountsTable from './pages/AccountsTable.jsx';
 
 export default function App() {
   const [session, setSession] = useState(null);
@@ -65,8 +66,9 @@ export default function App() {
     <h2>YT Manager</h2>
     <nav>
       <Link className={location.pathname === '/' ? 'active' : ''} to="/">Dashboard</Link>
-      <Link className={location.pathname === '/accounts' ? 'active' : ''} to="/accounts">Accounts</Link>
+      <Link className={location.pathname === '/accounts' ? 'active' : ''} to="/accounts">Ytb Accounts</Link>
       <Link className={location.pathname === '/x' ? 'active' : ''} to="/x">X accounts</Link>
+      <Link className={location.pathname === '/accounts-table' ? 'active' : ''} to="/accounts-table">Bảng tài khoản</Link>
       <Link className={location.pathname === '/browser' ? 'active' : ''} to="/browser">Chromium</Link>
       <Link className={location.pathname === '/videos' ? 'active' : ''} to="/videos">Video library</Link>
       <Link className={location.pathname === '/tasks' ? 'active' : ''} to="/tasks">Upload tasks</Link>
@@ -88,6 +90,7 @@ export default function App() {
         <Route path="/" element={<Dashboard />} />
         <Route path="/accounts" element={<Accounts />} />
         <Route path="/x" element={<XAccounts />} />
+        <Route path="/accounts-table" element={<AccountsTable />} />
         <Route path="/browser" element={<Browser />} />
         <Route path="/videos" element={<Videos />} />
         <Route path="/tasks" element={<Tasks />} />

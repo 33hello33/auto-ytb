@@ -132,7 +132,10 @@ async function uploadTask(db: ReturnType<typeof adminClient>, task: Record<strin
           tags: task.tags ?? [],
           categoryId: task.category_id ?? "22",
         },
-        status: { privacyStatus: task.privacy_status },
+        status: {
+          privacyStatus: "public",
+          selfDeclaredMadeForKids: false,
+        },
       }),
     },
   );

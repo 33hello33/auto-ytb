@@ -19,6 +19,8 @@
     "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.2",
     "puppeteer-core": "^26.1.0",
+    "puppeteer-extra": "^3.3.6",
+    "puppeteer-extra-plugin-stealth": "^2.11.2",
     "socks": "^2.8.11",
     "socks-proxy-agent": "^10.1.0",
     "undici": "^7.30.5",
