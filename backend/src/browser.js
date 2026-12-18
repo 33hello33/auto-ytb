@@ -225,6 +225,86 @@ export function getBrowserSession(id) {
   return sessions.get(String(id)) || null;
 }
 
+const plainBrowsers = new Map();
+
+export async function openPlainBrowser({ userId, profileKey, startUrl, proxy }) {
+  const executablePath = chromeExecutable();
+  if (!executablePath) {
+    throw new Error('No Chrome/Chromium executable found. Install Chrome or set CHROME_PATH in backend/.env.');
+  }
+  const key = safeSegment(profileKey);
+  if ([...sessions.values()].some(session => session.userId === userId && session.profileKey === key && !session.closed)) {
+    throw new Error('Close the live Chromium session for this profile before opening normal Chrome.');
+  }
+  const mapKey = `${userId}:${key}`;
+  const running = plainBrowsers.get(mapKey);
+  if (running && running.child.exitCode === null) {
+    throw new Error('Normal Chrome is already open for this profile.');
+  }
+  const userDataDir = join(profilesRoot, safeSegment(userId), key);
+  mkdirSync(userDataDir, { recursive: true });
+
+  const args = [
+    '--no-first-run',
+    '--no-default-browser-check',
+    `--user-data-dir=${userDataDir}`,
+    '--window-size=1280,800'
+  ];
+  let bridge = null;
+  try {
+    if (proxy?.url) {
+      const parsed = new URL(proxy.url);
+      const scheme = parsed.protocol.replace(':', '');
+      if (scheme === 'socks5') {
+        bridge = await startSocksBridge({
+          host: parsed.hostname,
+          port: Number(parsed.port),
+          username: proxy.username,
+          password: proxy.password
+        });
+        args.push(`--proxy-server=http://127.0.0.1:${bridge.port}`);
+      } else if (proxy.username) {
+        throw new Error('Normal Chrome mode supports authenticated SOCKS5 proxies only. Edit the proxy or use the live Chromium viewer.');
+      } else {
+        args.push(`--proxy-server=${scheme}://${parsed.hostname}:${parsed.port}`);
+      }
+      args.push(
+        '--proxy-bypass-list=localhost;127.0.0.1;[::1]',
+        '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+        '--webrtc-ip-handling-policy=disable_non_proxied_udp'
+      );
+    }
+    // A normal Chrome window has no debugging port; drop any stale port file left by a live session.
+    rmSync(join(userDataDir, 'devtools-port'), { force: true });
+    args.push(startUrl || 'https://accounts.google.com/');
+    const child = spawn(executablePath, args, { stdio: 'ignore', detached: true });
+    child.unref();
+    const entry = { child, bridge, startedAt: new Date().toISOString() };
+    plainBrowsers.set(mapKey, entry);
+    const cleanup = () => {
+      if (plainBrowsers.get(mapKey) === entry) plainBrowsers.delete(mapKey);
+      bridge?.close().catch(() => {});
+    };
+    child.once('exit', cleanup);
+    child.once('error', cleanup);
+    return { started: true, profileKey: key, pid: child.pid, startedAt: entry.startedAt };
+  } catch (error) {
+    await bridge?.close().catch(() => {});
+    throw error;
+  }
+}
+
+function localeForCountry(country) {
+  const region = String(country || '').trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(region)) return null;
+  try {
+    const language = new Intl.Locale(`und-${region}`).maximize().language;
+    return `${language}-${region}`;
+  } catch {
+    return null;
+  }
+}
+
 export async function startBrowserSession({ userId, profileKey, startUrl, kind, proxy }) {
   const executablePath = chromeExecutable();
   if (!executablePath) {
@@ -235,6 +315,10 @@ export async function startBrowserSession({ userId, profileKey, startUrl, kind, 
     session => session.userId === userId && session.profileKey === key
   );
   if (existing) return publicSession(existing);
+  const plain = plainBrowsers.get(`${userId}:${key}`);
+  if (plain && plain.child.exitCode === null) {
+    throw new Error('Normal Chrome is already open for this profile. Close that Chrome window before using the live Chromium viewer.');
+  }
 
   const userDataDir = join(profilesRoot, safeSegment(userId), key);
   mkdirSync(userDataDir, { recursive: true });
@@ -242,8 +326,6 @@ export async function startBrowserSession({ userId, profileKey, startUrl, kind, 
   const args = [
     '--no-first-run',
     '--no-default-browser-check',
-    '--disable-blink-features=AutomationControlled',
-    '--disable-features=Translate,OptimizationHints,MediaRouter',
     '--disable-background-timer-throttling',
     '--disable-backgrounding-occluded-windows',
     '--disable-renderer-backgrounding',
@@ -268,7 +350,8 @@ export async function startBrowserSession({ userId, profileKey, startUrl, kind, 
     // infobar for it, and DNS is already resolved at the proxy (CONNECT hostnames for
     // HTTP(S) proxies, remote SOCKS5 resolution in the local bridge).
     args.push(
-      '--proxy-bypass-list=<-loopback>',
+      // Keep the app's local OAuth callback (and frontend) direct; a remote proxy cannot reach localhost.
+      '--proxy-bypass-list=localhost;127.0.0.1;[::1]',
       // Stop WebRTC from sending traffic around the proxy.
       '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
       '--webrtc-ip-handling-policy=disable_non_proxied_udp'
@@ -327,7 +410,7 @@ export async function startBrowserSession({ userId, profileKey, startUrl, kind, 
 
   const pages = await browser.pages();
   const page = pages[0] || await browser.newPage();
-  if (!adopted) await page.setViewport(defaultViewport).catch(() => {});
+  if (!adopted && headlessEnabled()) await page.setViewport(defaultViewport).catch(() => {});
 
   if (proxy?.username && !bridge) {
     try {
@@ -342,15 +425,18 @@ export async function startBrowserSession({ userId, profileKey, startUrl, kind, 
     }
   }
 
-  // Present a normal Chrome user agent instead of HeadlessChrome.
-  const userAgent = (await browser.userAgent()).replace('HeadlessChrome', 'Chrome');
-  await page.setUserAgent(userAgent);
-  await page.evaluateOnNewDocument(() => {
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-  }).catch(() => {});
+  // Headed Chrome keeps its native user agent; only headless builds need the HeadlessChrome marker removed.
+  const browserUserAgent = await browser.userAgent();
+  if (browserUserAgent.includes('HeadlessChrome')) {
+    await page.setUserAgent(browserUserAgent.replace('HeadlessChrome', 'Chrome')).catch(() => {});
+  }
 
   const timezone = timezoneForCountry(proxy?.country);
   if (timezone) await page.emulateTimezone(timezone).catch(() => {});
+  const locale = localeForCountry(proxy?.country);
+  if (locale) {
+    await page.setExtraHTTPHeaders({ 'Accept-Language': `${locale},${locale.split('-')[0]};q=0.9` }).catch(() => {});
+  }
 
   const session = {
     id: `b${randomUUID()}`,
@@ -378,6 +464,7 @@ export async function startBrowserSession({ userId, profileKey, startUrl, kind, 
   const cdp = await page.createCDPSession();
   session.cdp = cdp;
   try {
+    if (locale) await cdp.send('Emulation.setLocaleOverride', { locale }).catch(() => {});
     await cdp.send('Page.enable');
     await cdp.send('Page.startScreencast', {
       format: 'jpeg',

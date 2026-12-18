@@ -31,11 +31,11 @@ Node scheduler -> YouTube uploads via the channel's assigned proxy
 
 ## OAuth flow
 
-1. The frontend requests `/api/youtube/oauth/start` from the Node API and receives a Google authorization URL.
+1. The frontend requests `/api/youtube/oauth/start` from the Node API and receives a Google authorization URL. When a Chrome/Chromium executable is available, the Accounts page instead calls `POST /api/youtube/oauth/chromium` with a chosen Chromium profile (the `quick-google` quick profile or a saved browser profile); the Node API creates the same authorization URL, starts or reuses that profile's live browser session at that URL, and returns the session so the consent screen runs inside the Chromium profile that is already signed in to Google.
 2. The Node API creates a random, one-use state value; only its hash, user ID, and ten-minute expiry are stored server-side.
 3. Google redirects to `/api/youtube/oauth/callback`. The Node API consumes the state once, exchanges the code, verifies the OpenID Connect subject, and encrypts the access and refresh tokens.
 4. `channels.list(mine=true)` is paginated, and every channel actually returned is upserted into `youtube_manager.yt_accounts` with its `oauth_connection_id`.
-5. One OAuth connection can therefore own multiple channel records; a user's separate Google identities are kept separate as well.
+5. One OAuth connection can therefore own multiple channel records; a user's separate Google identities are kept separate as well. The Chromium flow only changes where consent is completed: the callback, token storage, and channel sync are identical, and the live viewer reloads the accounts list when Chromium reaches the frontend `/accounts?oauth=…` redirect.
 
 The consent request asks only for `openid`, `email`, `profile`, `youtube.upload`, `youtube.readonly`, and `yt-analytics.readonly`. Read-only YouTube scopes cover channel metadata and comment/statistics reads; no comment write/moderation scope is requested.
 

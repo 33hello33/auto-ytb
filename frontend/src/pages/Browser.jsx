@@ -130,6 +130,45 @@ export default function Browser() {
     }
   }
 
+  async function openPlainProfile(profile) {
+    setBusy(`plain-${profile.id}`);
+    setError('');
+    setMessage('');
+    try {
+      await api('/api/browser/plain', {
+        method: 'POST',
+        body: JSON.stringify({ profileId: profile.id })
+      });
+      setMessage(`Đã mở ${profile.name} bằng Chrome thường (không live view). Thao tác trực tiếp trên cửa sổ Chrome; cookie vẫn lưu vào cùng hồ sơ.`);
+    } catch (openError) {
+      setError(openError.message);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function quickPlainOpen() {
+    setBusy('plain-quick');
+    setError('');
+    setMessage('');
+    try {
+      await api('/api/browser/plain', {
+        method: 'POST',
+        body: JSON.stringify({
+          profileKey: `quick-${form.kind}`,
+          kind: form.kind,
+          startUrl: form.startUrl || DEFAULT_URLS[form.kind],
+          proxyId: form.proxyId || null
+        })
+      });
+      setMessage('Đã mở Chrome thường với hồ sơ nhanh (không live view).');
+    } catch (openError) {
+      setError(openError.message);
+    } finally {
+      setBusy('');
+    }
+  }
+
   async function assignProfileProxy(profile, proxyId) {
     setBusy(profile.id);
     setError('');
@@ -203,6 +242,7 @@ export default function Browser() {
     <section className="panel">
       <h2>Tạo hồ sơ Chromium</h2>
       <p>Mỗi hồ sơ giữ cookie và phiên đăng nhập riêng trong thư mục trình duyệt. Dùng proxy SOCKS5 để đăng nhập Google hoặc tạo Gmail, sau đó có thể mở tiếp TikTok, X, Facebook trong cùng hồ sơ.</p>
+      <p className="browser-hint">Dùng <strong>Chrome thường</strong> khi cần đăng ký/đăng nhập thủ công (như tạo tài khoản X): cửa sổ Chrome mở trực tiếp không qua remote-debugging/live view nên không bị gắn cờ automation. Đóng cửa sổ Chrome thường trước khi mở lại hồ sơ đó ở chế độ live view.</p>
       <form className="form proxy-form" onSubmit={createProfile}>
         <input
           required
@@ -234,6 +274,9 @@ export default function Browser() {
         <button disabled={busy === 'create'}>{busy === 'create' ? 'Đang tạo…' : 'Tạo và mở'}</button>
         <button type="button" className="secondary-button" disabled={busy === 'quick'} onClick={quickOpen}>
           {busy === 'quick' ? 'Đang mở…' : 'Mở nhanh (không lưu hồ sơ)'}
+        </button>
+        <button type="button" className="secondary-button" disabled={busy === 'plain-quick'} onClick={quickPlainOpen}>
+          {busy === 'plain-quick' ? 'Đang mở…' : 'Mở Chrome thường (không live view)'}
         </button>
       </form>
       {!proxies.length && <p className="browser-hint">Chưa có proxy. Tạo proxy SOCKS5 ở tab YouTube accounts trước để tránh dùng IP thật.</p>}
@@ -285,9 +328,12 @@ export default function Browser() {
                 </select>
               </label>
             </div>
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button disabled={busy === profile.id} onClick={() => (running ? setActive(running) : openProfile(profile))}>
                 {running ? 'Xem' : 'Mở'}
+              </button>
+              <button className="secondary-button" disabled={busy === `plain-${profile.id}`} onClick={() => openPlainProfile(profile)}>
+                {busy === `plain-${profile.id}` ? 'Đang mở…' : 'Chrome thường'}
               </button>
               <button className="secondary-button" disabled={busy === profile.id} onClick={() => removeProfile(profile)}>Xóa</button>
             </div>

@@ -1,5 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/supabase.js';
+import BrowserViewer from '../components/BrowserViewer.jsx';
+
+const emptyProxyForm = { name: '', proxyType: 'http', host: '', port: '', username: '', password: '', country: '' };
 
 const oauthMessages = {
   connected: 'Google account connected. Channels returned by YouTube are now listed.',
@@ -19,22 +22,31 @@ export default function Accounts() {
   const [busyAccountId, setBusyAccountId] = useState('');
   const [syncingId, setSyncingId] = useState('');
   const [savingProxy, setSavingProxy] = useState(false);
-  const [proxyForm, setProxyForm] = useState({
-    name: '', proxyType: 'http', host: '', port: '', username: '', password: '', country: ''
-  });
+  const [browserStatus, setBrowserStatus] = useState(null);
+  const [chromiumProfiles, setChromiumProfiles] = useState([]);
+  const [chromiumTarget, setChromiumTarget] = useState('key:quick-google');
+  const [connecting, setConnecting] = useState(false);
+  const [oauthSession, setOauthSession] = useState(null);
+  const oauthHandledRef = useRef(false);
+  const [editingProxyId, setEditingProxyId] = useState('');
+  const [proxyForm, setProxyForm] = useState({ ...emptyProxyForm });
 
   async function load() {
     const results = await Promise.allSettled([
       api('/api/youtube/accounts'),
       api('/api/proxies'),
       api('/api/oauth/google/clients'),
-      api('/api/config/status')
+      api('/api/config/status'),
+      api('/api/browser/status'),
+      api('/api/browser/profiles')
     ]);
-    const [accountResult, proxyResult, clientResult, statusResult] = results;
+    const [accountResult, proxyResult, clientResult, statusResult, engineResult, profileResult] = results;
     const clientList = clientResult.status === 'fulfilled' ? clientResult.value : [];
     setAccounts(accountResult.status === 'fulfilled' ? accountResult.value : []);
     setProxies(proxyResult.status === 'fulfilled' ? proxyResult.value : []);
     setGoogleClients(clientList);
+    if (engineResult.status === 'fulfilled') setBrowserStatus(engineResult.value);
+    setChromiumProfiles(profileResult.status === 'fulfilled' ? profileResult.value : []);
     const configStatus = statusResult.status === 'fulfilled' ? statusResult.value : null;
     if (clientList.length && configStatus && !configStatus.googleOAuth) {
       setOauthClientId(current => current || clientList[0].id);
@@ -54,15 +66,52 @@ export default function Accounts() {
 
   async function connect() {
     setError('');
+    setMessage('');
+    setConnecting(true);
     try {
-      const path = oauthClientId
-        ? `/api/youtube/oauth/start?clientId=${encodeURIComponent(oauthClientId)}`
-        : '/api/youtube/oauth/start';
-      const { url } = await api(path);
-      window.location.assign(url);
+      if (browserStatus?.available) {
+        const [kind, value] = chromiumTarget.split(':');
+        const body = { clientId: oauthClientId || null };
+        if (kind === 'id') body.profileId = value;
+        else body.profileKey = value;
+        const result = await api('/api/youtube/oauth/chromium', {
+          method: 'POST',
+          body: JSON.stringify(body)
+        });
+        oauthHandledRef.current = false;
+        setOauthSession(result);
+        setMessage('Chọn tài khoản Google trong Chromium bên dưới và cấp quyền YouTube.');
+      } else {
+        const path = oauthClientId
+          ? `/api/youtube/oauth/start?clientId=${encodeURIComponent(oauthClientId)}`
+          : '/api/youtube/oauth/start';
+        const { url } = await api(path);
+        window.location.assign(url);
+      }
     } catch (connectError) {
       setError(connectError.message);
+    } finally {
+      setConnecting(false);
     }
+  }
+
+  function handleBrowserUrl(url) {
+    const current = oauthSession;
+    if (!current || oauthHandledRef.current) return;
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return;
+    }
+    if (parsed.pathname !== '/accounts' || !parsed.searchParams.has('oauth')) return;
+    oauthHandledRef.current = true;
+    setOauthSession(null);
+    setMessage(oauthMessages[parsed.searchParams.get('oauth')] || 'Google authorization finished.');
+    if (!current.reused) {
+      api(`/api/browser/sessions/${encodeURIComponent(current.session.id)}/stop`, { method: 'POST' }).catch(() => {});
+    }
+    load();
   }
 
   async function refresh() {
@@ -123,18 +172,53 @@ export default function Accounts() {
     setError('');
     setMessage('');
     try {
-      await api('/api/proxies', {
-        method: 'POST',
-        body: JSON.stringify({ ...proxyForm, port: Number(proxyForm.port) })
-      });
-      setProxyForm({ name: '', proxyType: 'http', host: '', port: '', username: '', password: '', country: '' });
-      setMessage('Proxy saved. Assign it to a channel, then use Check status to test the route.');
+      const payload = { ...proxyForm, port: Number(proxyForm.port) };
+      if (editingProxyId) {
+        if (!proxyForm.username && !proxyForm.password) {
+          delete payload.username;
+          delete payload.password;
+        }
+        await api(`/api/proxies/${encodeURIComponent(editingProxyId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload)
+        });
+        setEditingProxyId('');
+        setMessage('Proxy updated. Use Check status to test the route with the new settings.');
+      } else {
+        await api('/api/proxies', {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        });
+        setMessage('Proxy saved. Assign it to a channel, then use Check status to test the route.');
+      }
+      setProxyForm({ ...emptyProxyForm });
       await load();
     } catch (saveError) {
       setError(saveError.message);
     } finally {
       setSavingProxy(false);
     }
+  }
+
+  function editProxy(proxy) {
+    setEditingProxyId(proxy.id);
+    setProxyForm({
+      name: proxy.name || '',
+      proxyType: proxy.proxy_type || 'http',
+      host: proxy.host || '',
+      port: String(proxy.port || ''),
+      username: '',
+      password: '',
+      country: proxy.country || ''
+    });
+    setMessage('');
+    setError('');
+  }
+
+  function cancelProxyEdit() {
+    setEditingProxyId('');
+    setProxyForm({ ...emptyProxyForm });
+    setError('');
   }
 
   async function assignProxy(account, proxyId) {
@@ -191,11 +275,34 @@ export default function Accounts() {
       <option value="">Default Google OAuth</option>
       {googleClients.map(client => <option key={client.id} value={client.id}>{client.name}</option>)}
     </select>}
+    {browserStatus?.available && <select
+      value={chromiumTarget}
+      onChange={event => setChromiumTarget(event.target.value)}
+      title="Chromium profile used for Google sign-in"
+      style={{ padding: '8px', border: '1px solid #d1d5db', borderRadius: 8 }}
+    >
+      <option value="key:quick-google">Chromium: quick-google (hồ sơ nhanh)</option>
+      {chromiumProfiles.filter(profile => profile.kind !== 'x').map(profile => (
+        <option key={profile.id} value={`id:${profile.id}`}>Chromium: {profile.name}</option>
+      ))}
+    </select>}
     <button onClick={refresh} disabled={refreshing}>{refreshing ? 'Refreshing…' : 'Refresh channels'}</button>
-    <button onClick={connect}>Add YouTube account</button>
+    <button onClick={connect} disabled={connecting}>{connecting ? 'Đang mở Google…' : 'Add YouTube account'}</button>
   </div></header>
     {message && <p className="success-message">{message}</p>}
     {error && <p className="error">{error}</p>}
+    {oauthSession && <section className="panel browser-panel">
+      <div className="browser-panel-head">
+        <h2>Đăng nhập Google trong Chromium</h2>
+        <span className="status">{oauthSession.clientName}</span>
+      </div>
+      <p>Chọn tài khoản Google đã đăng nhập trong hồ sơ Chromium này và đồng ý quyền YouTube. Kênh sẽ tự cập nhật sau khi hoàn tất.</p>
+      <BrowserViewer
+        session={oauthSession.session}
+        onClose={() => setOauthSession(null)}
+        onUrlChange={handleBrowserUrl}
+      />
+    </section>}
     <section className="panel">
       <h2>Channel proxies</h2>
       <p>HTTP, HTTPS, and SOCKS5 proxies are used by the backend for YouTube API calls and scheduled uploads after assignment. Google sign-in and the initial OAuth callback run directly, not through this proxy.</p>
@@ -206,17 +313,21 @@ export default function Accounts() {
         </select>
         <input required placeholder="Host (e.g. proxy.example.com)" value={proxyForm.host} onChange={event => setProxyForm({ ...proxyForm, host: event.target.value })} />
         <input required type="number" min="1" max="65535" placeholder="Port" value={proxyForm.port} onChange={event => setProxyForm({ ...proxyForm, port: event.target.value })} />
-        <input autoComplete="off" placeholder="Username (optional)" value={proxyForm.username} onChange={event => setProxyForm({ ...proxyForm, username: event.target.value })} />
-        <input autoComplete="new-password" type="password" placeholder="Password (optional)" value={proxyForm.password} onChange={event => setProxyForm({ ...proxyForm, password: event.target.value })} />
-        <input placeholder="Country (optional)" value={proxyForm.country} onChange={event => setProxyForm({ ...proxyForm, country: event.target.value })} />
-        <button disabled={savingProxy}>{savingProxy ? 'Saving…' : 'Save proxy'}</button>
+        <input autoComplete="off" placeholder={editingProxyId ? 'Username (để trống nếu không đổi)' : 'Username (optional)'} value={proxyForm.username} onChange={event => setProxyForm({ ...proxyForm, username: event.target.value })} />
+        <input autoComplete="new-password" type="password" placeholder={editingProxyId ? 'Password (để trống nếu không đổi)' : 'Password (optional)'} value={proxyForm.password} onChange={event => setProxyForm({ ...proxyForm, password: event.target.value })} />
+        <input placeholder="Country ISO code (vd VN, US)" value={proxyForm.country} onChange={event => setProxyForm({ ...proxyForm, country: event.target.value })} />
+        <button disabled={savingProxy}>{savingProxy ? 'Saving…' : editingProxyId ? 'Update proxy' : 'Save proxy'}</button>
+        {editingProxyId && <button type="button" className="secondary-button" disabled={savingProxy} onClick={cancelProxyEdit}>Cancel</button>}
       </form>
       {proxies.map(proxy => {
         const assignedAccount = accounts.find(account => account.proxy_id === proxy.id);
         return <div className="proxy-row" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, padding: '10px 0', borderTop: '1px solid #e5e7eb' }} key={proxy.id}>
-          <span><strong>{proxy.name}</strong> · {proxy.proxy_type.toUpperCase()} · {proxy.host}:{proxy.port} · {proxy.status}</span>
+          <span><strong>{proxy.name}</strong> · {proxy.proxy_type.toUpperCase()} · {proxy.host}:{proxy.port} · {proxy.country || 'no country'} · {proxy.status}</span>
           <span>{assignedAccount ? `Assigned: ${assignedAccount.channel_title}` : 'Unassigned'}</span>
-          {!assignedAccount && <button className="secondary-button" onClick={() => deleteProxy(proxy)}>Delete</button>}
+          <span style={{ display: 'flex', gap: 8 }}>
+            <button className="secondary-button" onClick={() => editProxy(proxy)}>Edit</button>
+            {!assignedAccount && <button className="secondary-button" onClick={() => deleteProxy(proxy)}>Delete</button>}
+          </span>
         </div>;
       })}
     </section>

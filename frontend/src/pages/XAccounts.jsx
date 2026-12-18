@@ -13,6 +13,7 @@ export default function XAccounts() {
   const [loadError, setLoadError] = useState('');
   const [message, setMessage] = useState('');
   const [form, setForm] = useState(EMPTY_ACCOUNT);
+  const [editingProxyId, setEditingProxyId] = useState('');
   const [proxyForm, setProxyForm] = useState({
     name: '', proxyType: 'socks5', host: '', port: '', username: '', password: '', country: ''
   });
@@ -101,18 +102,53 @@ export default function XAccounts() {
     setError('');
     setMessage('');
     try {
-      await api('/api/proxies', {
-        method: 'POST',
-        body: JSON.stringify({ ...proxyForm, port: Number(proxyForm.port) })
-      });
+      const payload = { ...proxyForm, port: Number(proxyForm.port) };
+      if (editingProxyId) {
+        if (!proxyForm.username && !proxyForm.password) {
+          delete payload.username;
+          delete payload.password;
+        }
+        await api(`/api/proxies/${encodeURIComponent(editingProxyId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload)
+        });
+        setEditingProxyId('');
+        setMessage('Đã cập nhật proxy.');
+      } else {
+        await api('/api/proxies', {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        });
+        setMessage('Đã lưu proxy. Gán proxy cho tài khoản X; các request X API sẽ đi qua proxy này.');
+      }
       setProxyForm({ name: '', proxyType: 'socks5', host: '', port: '', username: '', password: '', country: '' });
-      setMessage('Đã lưu proxy. Gán proxy cho tài khoản X; các request X API sẽ đi qua proxy này.');
       await load();
     } catch (proxyError) {
       setError(proxyError.message);
     } finally {
       setBusy('');
     }
+  }
+
+  function editProxy(proxy) {
+    setEditingProxyId(proxy.id);
+    setProxyForm({
+      name: proxy.name || '',
+      proxyType: proxy.proxy_type || 'socks5',
+      host: proxy.host || '',
+      port: String(proxy.port || ''),
+      username: '',
+      password: '',
+      country: proxy.country || ''
+    });
+    setMessage('');
+    setError('');
+  }
+
+  function cancelProxyEdit() {
+    setEditingProxyId('');
+    setProxyForm({ name: '', proxyType: 'socks5', host: '', port: '', username: '', password: '', country: '' });
+    setError('');
   }
 
   async function assignProxy(account, proxyId) {
@@ -186,15 +222,17 @@ export default function XAccounts() {
         </select>
         <input required placeholder="Host (vd: 1.2.3.4)" value={proxyForm.host} onChange={event => setProxyForm({ ...proxyForm, host: event.target.value })} />
         <input required type="number" min="1" max="65535" placeholder="Port" value={proxyForm.port} onChange={event => setProxyForm({ ...proxyForm, port: event.target.value })} />
-        <input autoComplete="off" placeholder="Username (tùy chọn)" value={proxyForm.username} onChange={event => setProxyForm({ ...proxyForm, username: event.target.value })} />
-        <input autoComplete="new-password" type="password" placeholder="Password (tùy chọn)" value={proxyForm.password} onChange={event => setProxyForm({ ...proxyForm, password: event.target.value })} />
-        <input placeholder="Country (tùy chọn)" value={proxyForm.country} onChange={event => setProxyForm({ ...proxyForm, country: event.target.value })} />
-        <button disabled={busy === 'proxy'}>{busy === 'proxy' ? 'Đang lưu…' : 'Lưu proxy'}</button>
+        <input autoComplete="off" placeholder={editingProxyId ? 'Username (để trống nếu không đổi)' : 'Username (tùy chọn)'} value={proxyForm.username} onChange={event => setProxyForm({ ...proxyForm, username: event.target.value })} />
+        <input autoComplete="new-password" type="password" placeholder={editingProxyId ? 'Password (để trống nếu không đổi)' : 'Password (tùy chọn)'} value={proxyForm.password} onChange={event => setProxyForm({ ...proxyForm, password: event.target.value })} />
+        <input placeholder="Country ISO code (vd VN, US)" value={proxyForm.country} onChange={event => setProxyForm({ ...proxyForm, country: event.target.value })} />
+        <button disabled={busy === 'proxy'}>{busy === 'proxy' ? 'Đang lưu…' : editingProxyId ? 'Cập nhật proxy' : 'Lưu proxy'}</button>
+        {editingProxyId && <button type="button" className="secondary-button" disabled={busy === 'proxy'} onClick={cancelProxyEdit}>Hủy</button>}
       </form>
       <div className="proxy-row" style={{ display: 'grid', gap: 6 }}>
         {proxies.map(proxy => (
-          <span key={proxy.id}>
-            <strong>{proxy.name}</strong> · {proxy.proxy_type.toUpperCase()} · {proxy.host}:{proxy.port} · {proxy.status}
+          <span key={proxy.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <span><strong>{proxy.name}</strong> · {proxy.proxy_type.toUpperCase()} · {proxy.host}:{proxy.port} · {proxy.country || 'no country'} · {proxy.status}</span>
+            <button type="button" className="secondary-button" onClick={() => editProxy(proxy)}>Sửa</button>
           </span>
         ))}
         {!proxies.length && <span>Chưa có proxy nào.</span>}

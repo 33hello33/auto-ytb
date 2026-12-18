@@ -14,11 +14,13 @@ const SPECIAL_KEYS = new Set([
   'PageUp', 'PageDown', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'
 ]);
 
-export default function BrowserViewer({ session, onClose }) {
+export default function BrowserViewer({ session, onClose, onUrlChange }) {
   const canvasRef = useRef(null);
   const wsRef = useRef(null);
   const pressedRef = useRef(false);
   const lastPointRef = useRef({ nx: 0.5, ny: 0.5 });
+  const onUrlChangeRef = useRef(onUrlChange);
+  onUrlChangeRef.current = onUrlChange;
   const [connected, setConnected] = useState(false);
   const [status, setStatus] = useState('Connecting…');
   const [error, setError] = useState('');
@@ -74,8 +76,14 @@ export default function BrowserViewer({ session, onClose }) {
           return;
         }
         if (message.type === 'frame') drawFrame(message);
-        else if (message.type === 'url') setUrlInput(message.url || '');
-        else if (message.type === 'hello' && message.session?.url) setUrlInput(message.session.url);
+        else if (message.type === 'url') {
+          setUrlInput(message.url || '');
+          onUrlChangeRef.current?.(message.url || '');
+        }
+        else if (message.type === 'hello' && message.session?.url) {
+          setUrlInput(message.session.url);
+          onUrlChangeRef.current?.(message.session.url);
+        }
         else if (message.type === 'closed') { setStatus('Browser closed'); setConnected(false); }
         else if (message.type === 'error') setError(message.message);
       };

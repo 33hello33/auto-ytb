@@ -11,7 +11,9 @@ import { proxyForAccount, proxyForId, safeProxyRecord } from './proxy.js';
 import { normalizeProxyType } from './proxyUrl.js';
 import {
   browserStatus,
+  getBrowserSession,
   listBrowserSessions,
+  openPlainBrowser,
   startBrowserSession,
   stopBrowserSession
 } from './browser.js';
@@ -127,36 +129,76 @@ router.delete('/api/oauth/google/clients/:id', requireUser, async (req, res) => 
   }
 });
 
+async function createGoogleAuthUrl(userId, clientRowId) {
+  const credentials = await resolveGoogleCredentials({ userId, clientRowId });
+  if (!credentials.clientId || !credentials.clientSecret) {
+    throw new Error('Google OAuth is not configured. Add a Google OAuth client in Settings or set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and GOOGLE_REDIRECT_URI in backend/.env.');
+  }
+  const client = oauthClient(null, credentials);
+  const url = client.generateAuthUrl({
+    access_type: 'offline',
+    prompt: 'select_account consent',
+    state: await createOAuthState(userId, credentials.id || null),
+    scope: [
+      'openid', 'email', 'profile',
+      'https://www.googleapis.com/auth/youtube.upload',
+      'https://www.googleapis.com/auth/youtube.readonly',
+      'https://www.googleapis.com/auth/youtube.force-ssl',
+      'https://www.googleapis.com/auth/yt-analytics.readonly'
+    ]
+  });
+  return { url, clientName: credentials.name || 'Default Google OAuth' };
+}
+
+function googleAuthError(error) {
+  const message = error?.message || 'Could not start Google sign-in';
+  const needsMigration = /yt_oauth_clients|google_client_id|yt_oauth_states|oauth_connection_id|schema cache/i.test(message);
+  return needsMigration
+    ? `${message}. Apply supabase/migrations/014_youtube_manager_oauth_clients.sql (and earlier OAuth migrations) in the Supabase SQL Editor.`
+    : message;
+}
+
 router.get(['/api/oauth/google/start', '/api/youtube/oauth/start'], requireUser, async (req, res) => {
   try {
     const clientRowId = req.query.clientId ? String(req.query.clientId) : null;
-    const credentials = await resolveGoogleCredentials({ userId: req.user.id, clientRowId });
-    if (!credentials.clientId || !credentials.clientSecret) {
-      return res.status(400).json({
-        error: 'Google OAuth is not configured. Add a Google OAuth client in Settings or set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and GOOGLE_REDIRECT_URI in backend/.env.'
-      });
-    }
-    const client = oauthClient(null, credentials);
-    const url = client.generateAuthUrl({
-      access_type: 'offline',
-      prompt: 'select_account consent',
-      state: await createOAuthState(req.user.id, credentials.id || null),
-      scope: [
-        'openid', 'email', 'profile',
-        'https://www.googleapis.com/auth/youtube.upload',
-        'https://www.googleapis.com/auth/youtube.readonly',
-        'https://www.googleapis.com/auth/youtube.force-ssl',
-        'https://www.googleapis.com/auth/yt-analytics.readonly'
-      ]
-    });
-    res.json({ url, clientName: credentials.name || 'Default Google OAuth' });
+    res.json(await createGoogleAuthUrl(req.user.id, clientRowId));
   } catch (error) {
-    const needsMigration = /yt_oauth_clients|google_client_id|yt_oauth_states|oauth_connection_id|schema cache/i.test(error.message || '');
-    res.status(400).json({
-      error: needsMigration
-        ? `${error.message}. Apply supabase/migrations/014_youtube_manager_oauth_clients.sql (and earlier OAuth migrations) in the Supabase SQL Editor.`
-        : error.message || 'Could not start Google sign-in'
+    res.status(400).json({ error: googleAuthError(error) });
+  }
+});
+
+router.post('/api/youtube/oauth/chromium', requireUser, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const clientRowId = body.clientId ? String(body.clientId) : null;
+    let profileKey = String(body.profileKey || '').trim();
+    let proxyId = body.proxyId || null;
+    if (body.profileId) {
+      const { data: profileRow, error: profileError } = await table('yt_browser_profiles').select('*')
+        .eq('id', body.profileId).eq('user_id', req.user.id).maybeSingle();
+      if (profileError) throw profileError;
+      if (!profileRow) return res.status(404).json({ error: 'Chromium profile not found' });
+      profileKey = profileRow.profile_key;
+      proxyId = profileRow.proxy_id || null;
+    }
+    if (!profileKey) return res.status(400).json({ error: 'profileKey or profileId is required' });
+    const { url, clientName } = await createGoogleAuthUrl(req.user.id, clientRowId);
+    const proxy = proxyId ? await proxyForId(proxyId, req.user.id) : null;
+    const reused = listBrowserSessions(req.user.id).some(session => session.profileKey === profileKey);
+    const session = await startBrowserSession({
+      userId: req.user.id,
+      profileKey,
+      kind: 'google',
+      startUrl: url,
+      proxy
     });
+    if (reused) {
+      const internal = getBrowserSession(session.id);
+      await internal?.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+    }
+    res.status(201).json({ url, clientName, session, reused });
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint({ message: googleAuthError(error) }) });
   }
 });
 
@@ -975,12 +1017,27 @@ router.post('/api/comments/:commentId/reply', requireUser, async (req, res) => {
   }
 });
 
+function normalizeProxyCountry(value) {
+  const country = String(value || '').trim();
+  if (!country) return null;
+  if (!/^[a-z]{2}$/i.test(country)) {
+    throw new Error('Country must be a 2-letter ISO code such as VN or US');
+  }
+  return country.toUpperCase();
+}
+
 router.post('/api/proxies', requireUser, async (req, res, next) => {
   try {
     const body = req.body || {};
     let type;
     try {
       type = normalizeProxyType(body.proxyType);
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
+    }
+    let country;
+    try {
+      country = normalizeProxyCountry(body.country);
     } catch (error) {
       return res.status(400).json({ error: error.message });
     }
@@ -1009,11 +1066,92 @@ router.post('/api/proxies', requireUser, async (req, res, next) => {
       port,
       username_encrypted: body.username ? encryptSecret(body.username) : null,
       password_encrypted: body.password ? encryptSecret(body.password) : null,
-      country: body.country?.trim() || null,
+      country,
       status: 'inactive'
     }).select('*').single();
     if (error) throw error;
     res.status(201).json(safeProxyRecord(data));
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.patch('/api/proxies/:id', requireUser, async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const { data: existing, error: existingError } = await table('yt_proxies').select('*')
+      .eq('id', req.params.id).eq('user_id', req.user.id).maybeSingle();
+    if (existingError) throw existingError;
+    if (!existing) return res.status(404).json({ error: 'Proxy not found' });
+
+    const update = {};
+    let connectionChanged = false;
+    if (body.name !== undefined) {
+      const name = String(body.name || '').trim();
+      if (!name) return res.status(400).json({ error: 'Proxy name is required' });
+      update.name = name;
+    }
+    if (body.proxyType !== undefined) {
+      try {
+        update.proxy_type = normalizeProxyType(body.proxyType);
+      } catch (error) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (update.proxy_type !== existing.proxy_type) connectionChanged = true;
+    }
+    if (body.host !== undefined) {
+      const host = String(body.host || '').trim();
+      if (!/^(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])$/.test(host)) {
+        return res.status(400).json({ error: 'Proxy host is invalid' });
+      }
+      update.host = host;
+      if (host !== existing.host) connectionChanged = true;
+    }
+    if (body.port !== undefined) {
+      const port = Number(body.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return res.status(400).json({ error: 'A valid port is required' });
+      }
+      update.port = port;
+      if (port !== existing.port) connectionChanged = true;
+    }
+    if (body.username !== undefined || body.password !== undefined) {
+      const username = String(body.username || '');
+      const password = String(body.password || '');
+      if (Boolean(username) !== Boolean(password)) {
+        return res.status(400).json({ error: 'Proxy username and password must both be provided' });
+      }
+      update.username_encrypted = username ? encryptSecret(username) : null;
+      update.password_encrypted = password ? encryptSecret(password) : null;
+      connectionChanged = true;
+    }
+    if (body.country !== undefined) {
+      try {
+        update.country = normalizeProxyCountry(body.country);
+      } catch (error) {
+        return res.status(400).json({ error: error.message });
+      }
+    }
+    if (!Object.keys(update).length) return res.status(400).json({ error: 'Nothing to update' });
+
+    const nextType = update.proxy_type || existing.proxy_type;
+    const nextHost = update.host || existing.host;
+    const nextPort = update.port || existing.port;
+    try {
+      const parsed = new URL(`${nextType}://${nextHost}:${nextPort}`);
+      if (!parsed.hostname || parsed.port !== String(nextPort)) throw new Error('Invalid proxy endpoint');
+    } catch {
+      return res.status(400).json({ error: 'Proxy host is invalid' });
+    }
+    if (connectionChanged) {
+      update.status = 'inactive';
+      update.last_checked_at = null;
+    }
+    const { data, error } = await table('yt_proxies').update(update)
+      .eq('id', req.params.id).eq('user_id', req.user.id).select('*').maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'Proxy not found' });
+    res.json(safeProxyRecord(data));
   } catch (error) {
     next(error);
   }
@@ -1132,6 +1270,38 @@ router.post('/api/browser/sessions/:id/stop', requireUser, async (req, res, next
     res.json({ stopped: true });
   } catch (error) {
     next(error);
+  }
+});
+
+router.post('/api/browser/plain', requireUser, async (req, res) => {
+  try {
+    const body = req.body || {};
+    let profileKey = String(body.profileKey || '').trim();
+    let startUrl = null;
+    let kind = body.kind || 'generic';
+    let proxyId = body.proxyId || null;
+    if (body.profileId) {
+      const { data: profileRow, error: profileError } = await table('yt_browser_profiles').select('*')
+        .eq('id', body.profileId).eq('user_id', req.user.id).maybeSingle();
+      if (profileError) throw profileError;
+      if (!profileRow) return res.status(404).json({ error: 'Profile not found' });
+      profileKey = profileRow.profile_key;
+      kind = profileRow.kind;
+      startUrl = profileRow.start_url;
+      proxyId = profileRow.proxy_id || null;
+    }
+    if (!profileKey) return res.status(400).json({ error: 'profileKey or profileId is required' });
+    if (body.startUrl) startUrl = normalizeStartUrl(body.startUrl);
+    const proxy = proxyId ? await proxyForId(proxyId, req.user.id) : null;
+    const result = await openPlainBrowser({
+      userId: req.user.id,
+      profileKey,
+      startUrl: startUrl || defaultStartUrl(kind),
+      proxy
+    });
+    res.status(201).json(result);
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
   }
 });
 
