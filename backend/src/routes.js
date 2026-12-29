@@ -4,7 +4,7 @@ import { google } from 'googleapis';
 import { table, requireUser } from './supabase.js';
 import { config } from './config.js';
 import { integrationStatus, settingsSnapshot, saveSettings } from './settings.js';
-import { oauthClient, createOAuthState, consumeOAuthState, syncChannels, syncAccountChannel, encryptedTokens, youtubeClient, resolveGoogleCredentials } from './oauth.js';
+import { oauthClient, createOAuthState, consumeOAuthState, syncChannels, syncAccountChannel, encryptedTokens, youtubeClient, resolveGoogleCredentials, refreshConnection } from './oauth.js';
 import { decryptSecret, encryptSecret } from './crypto.js';
 import { createUploadUrl, deleteObject } from './r2.js';
 import { proxyForAccount, proxyForId, safeProxyRecord } from './proxy.js';
@@ -202,6 +202,42 @@ router.post('/api/youtube/oauth/chromium', requireUser, async (req, res) => {
   }
 });
 
+router.post('/api/youtube/oauth/chrome', requireUser, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const clientRowId = body.clientId ? String(body.clientId) : null;
+    let profileKey = String(body.profileKey || '').trim();
+    let proxyId = body.proxyId || null;
+    if (body.profileId) {
+      const { data: profileRow, error: profileError } = await table('yt_browser_profiles').select('*')
+        .eq('id', body.profileId).eq('user_id', req.user.id).maybeSingle();
+      if (profileError) throw profileError;
+      if (!profileRow) return res.status(404).json({ error: 'Profile not found' });
+      profileKey = profileRow.profile_key;
+      proxyId = profileRow.proxy_id || null;
+    } else if (!profileKey && body.accountId) {
+      const { data: account, error: accountError } = await table('yt_accounts').select('*')
+        .eq('id', body.accountId).eq('user_id', req.user.id).maybeSingle();
+      if (accountError) throw accountError;
+      if (!account) return res.status(404).json({ error: 'Account not found' });
+      profileKey = youtubeProfileKey(account);
+      proxyId = account.proxy_id || null;
+    }
+    if (!profileKey) return res.status(400).json({ error: 'profileKey, profileId, or accountId is required' });
+    const { url, clientName } = await createGoogleAuthUrl(req.user.id, clientRowId);
+    const proxy = proxyId ? await proxyForId(proxyId, req.user.id) : null;
+    const result = await openPlainBrowser({
+      userId: req.user.id,
+      profileKey,
+      startUrl: url,
+      proxy
+    });
+    res.status(201).json({ url, clientName, ...result });
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint({ message: googleAuthError(error) }) });
+  }
+});
+
 router.get(['/api/oauth/google/callback', '/api/youtube/oauth/callback'], async (req, res) => {
   const frontend = new URL('/accounts', config.frontendUrl);
   try {
@@ -291,59 +327,6 @@ router.get(['/api/accounts', '/api/youtube/accounts'], requireUser, async (req, 
   if (error) return res.status(400).json({ error: error.message });
   res.json(data);
 });
-
-async function setConnectionStatus(connection, userId, status) {
-  const { error: connectionError } = await table('yt_oauth_connections')
-    .update({ status, updated_at: new Date().toISOString() })
-    .eq('id', connection.id)
-    .eq('user_id', userId);
-  if (connectionError) throw connectionError;
-  const { error: accountError } = await table('yt_accounts')
-    .update({ status, updated_at: new Date().toISOString() })
-    .eq('oauth_connection_id', connection.id)
-    .eq('user_id', userId);
-  if (accountError) throw accountError;
-}
-
-async function refreshConnection(connection, userId, proxyUrl) {
-  const refreshToken = decryptSecret(connection.encrypted_refresh_token);
-  if (!refreshToken) {
-    await setConnectionStatus(connection, userId, 'reauth_required');
-    const error = new Error('Google authorization must be renewed');
-    error.code = 'reauth_required';
-    throw error;
-  }
-  const googleCredentials = await resolveGoogleCredentials({ userId, clientRowId: connection.oauth_client_id });
-  const client = oauthClient(proxyUrl, googleCredentials);
-  client.setCredentials({ refresh_token: refreshToken });
-  let credentials;
-  try {
-    ({ credentials } = await client.refreshAccessToken());
-  } catch (error) {
-    if (error.response?.data?.error === 'invalid_grant') {
-      await setConnectionStatus(connection, userId, 'reauth_required');
-      const reauthError = new Error('Google authorization expired or was revoked');
-      reauthError.code = 'reauth_required';
-      throw reauthError;
-    }
-    throw error;
-  }
-  if (!credentials.access_token) throw new Error('Could not refresh Google authorization');
-  const update = {
-    encrypted_access_token: encryptSecret(credentials.access_token),
-    token_expiry: credentials.expiry_date ? new Date(credentials.expiry_date).toISOString() : null,
-    status: 'connected',
-    updated_at: new Date().toISOString()
-  };
-  if (credentials.refresh_token) {
-    update.encrypted_refresh_token = encryptSecret(credentials.refresh_token);
-  }
-  const { error } = await table('yt_oauth_connections').update(update)
-    .eq('id', connection.id)
-    .eq('user_id', userId);
-  if (error) throw error;
-  return credentials.access_token;
-}
 
 async function connectionForAccount(account, userId) {
   if (account.oauth_connection_id) {
@@ -666,6 +649,97 @@ router.post('/api/tasks/:id/cancel', requireUser, async (req, res) => {
   const { data, error } = await table('yt_upload_tasks').update({ status: 'cancelled', updated_at: new Date().toISOString() }).eq('id', req.params.id).eq('user_id', req.user.id).eq('status', 'pending').select('*').single();
   if (error) return res.status(404).json({ error: 'Pending task not found' });
   res.json(data);
+});
+
+router.post('/api/tasks/:id/retry', requireUser, async (req, res) => {
+  try {
+    const { data, error } = await table('yt_upload_tasks')
+      .update({
+        status: 'pending',
+        retry_count: 0,
+        last_error: null,
+        updated_at: new Date().toISOString()
+      })
+      .eq('id', req.params.id)
+      .eq('user_id', req.user.id)
+      .eq('status', 'failed')
+      .select('*')
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'Failed task not found' });
+    res.json(data);
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+router.patch('/api/tasks/:id', requireUser, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const { data: task, error } = await table('yt_upload_tasks').select('*')
+      .eq('id', req.params.id)
+      .eq('user_id', req.user.id)
+      .maybeSingle();
+    if (error) throw error;
+    if (!task) return res.status(404).json({ error: 'Task not found' });
+    if (!['pending', 'failed'].includes(task.status)) {
+      return res.status(409).json({ error: 'Only pending or failed tasks can be edited' });
+    }
+
+    const update = {};
+    if (body.accountId !== undefined) {
+      const { data: account, error: accountError } = await table('yt_accounts').select('id')
+        .eq('id', body.accountId)
+        .eq('user_id', req.user.id)
+        .maybeSingle();
+      if (accountError) throw accountError;
+      if (!account) return res.status(400).json({ error: 'Account is not owned by this user' });
+      update.account_id = body.accountId;
+    }
+    if (body.videoId !== undefined) {
+      const { data: video, error: videoError } = await table('yt_videos').select('id')
+        .eq('id', body.videoId)
+        .eq('user_id', req.user.id)
+        .maybeSingle();
+      if (videoError) throw videoError;
+      if (!video) return res.status(400).json({ error: 'Video is not owned by this user' });
+      update.video_id = body.videoId;
+    }
+    if (body.title !== undefined) {
+      const title = String(body.title).trim();
+      if (!title) return res.status(400).json({ error: 'YouTube title is required' });
+      update.title = title;
+    }
+    if (body.description !== undefined) update.description = String(body.description ?? '');
+    if (body.tags !== undefined) update.tags = Array.isArray(body.tags) ? body.tags : [];
+    if (body.categoryId !== undefined) update.category_id = body.categoryId || '22';
+    if (body.privacyStatus !== undefined) update.privacy_status = body.privacyStatus || 'public';
+    if (body.scheduledAt !== undefined) {
+      if (body.scheduledAt) {
+        const parsed = new Date(body.scheduledAt);
+        if (Number.isNaN(parsed.getTime())) {
+          return res.status(400).json({ error: 'Scheduled time is invalid' });
+        }
+        update.scheduled_at = parsed.toISOString();
+      } else {
+        update.scheduled_at = null;
+      }
+    }
+    if (!Object.keys(update).length) {
+      return res.status(400).json({ error: 'No task changes were provided' });
+    }
+
+    update.updated_at = new Date().toISOString();
+    const { data: updated, error: updateError } = await table('yt_upload_tasks').update(update)
+      .eq('id', task.id)
+      .eq('user_id', req.user.id)
+      .select('*')
+      .single();
+    if (updateError) throw updateError;
+    res.json(updated);
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
 });
 
 const MIGRATION_010 = 'supabase/migrations/010_youtube_manager_video_metadata_comments.sql';
@@ -1711,6 +1785,111 @@ router.post('/api/x/tasks/:id/cancel', requireUser, async (req, res) => {
   }
 });
 
+router.post('/api/x/tasks/:id/retry', requireUser, async (req, res) => {
+  try {
+    const { data, error } = await table('yt_x_tasks')
+      .update({
+        status: 'pending',
+        retry_count: 0,
+        last_error: null,
+        updated_at: new Date().toISOString()
+      })
+      .eq('id', req.params.id)
+      .eq('user_id', req.user.id)
+      .eq('status', 'failed')
+      .select('*')
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'Failed X task not found' });
+    res.json(data);
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
+router.patch('/api/x/tasks/:id', requireUser, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const { data: task, error } = await table('yt_x_tasks').select('*')
+      .eq('id', req.params.id)
+      .eq('user_id', req.user.id)
+      .maybeSingle();
+    if (error) throw error;
+    if (!task) return res.status(404).json({ error: 'X task not found' });
+    if (!['pending', 'failed'].includes(task.status)) {
+      return res.status(409).json({ error: 'Only pending or failed tasks can be edited' });
+    }
+
+    const update = {};
+    if (body.accountId !== undefined || body.xAccountId !== undefined) {
+      const accountId = body.accountId || body.xAccountId;
+      const { data: account, error: accountError } = await table('yt_x_accounts').select('id,handle,encrypted_access_token')
+        .eq('id', accountId)
+        .eq('user_id', req.user.id)
+        .maybeSingle();
+      if (accountError) throw accountError;
+      if (!account) return res.status(400).json({ error: 'X account is not owned by this user' });
+      if (!account.encrypted_access_token) {
+        return res.status(400).json({ error: `X account @${account.handle} is not connected to the X API. Connect it from the X accounts tab first.` });
+      }
+      update.x_account_id = accountId;
+    }
+
+    const content = body.content !== undefined
+      ? String(body.content ?? '').trim()
+      : String(task.content || '').trim();
+    if (content.length > 25000) {
+      return res.status(400).json({ error: 'X post text is too long (maximum 25,000 characters)' });
+    }
+    if (body.content !== undefined) update.content = content;
+
+    const videoId = body.videoId !== undefined ? (body.videoId || null) : task.video_id;
+    if (body.videoId !== undefined) {
+      if (videoId) {
+        const { data: video, error: videoError } = await table('yt_videos').select('id,file_path')
+          .eq('id', videoId)
+          .eq('user_id', req.user.id)
+          .maybeSingle();
+        if (videoError) throw videoError;
+        if (!video) return res.status(400).json({ error: 'Video is not owned by this user' });
+        if (!video.file_path) {
+          return res.status(400).json({ error: 'This video has not been uploaded to storage yet' });
+        }
+      }
+      update.video_id = videoId;
+    }
+    if (!content && !videoId) {
+      return res.status(400).json({ error: 'Add post text or attach a video' });
+    }
+
+    if (body.scheduledAt !== undefined) {
+      if (body.scheduledAt) {
+        const parsed = new Date(body.scheduledAt);
+        if (Number.isNaN(parsed.getTime())) {
+          return res.status(400).json({ error: 'Scheduled time is invalid' });
+        }
+        update.scheduled_at = parsed.toISOString();
+      } else {
+        update.scheduled_at = null;
+      }
+    }
+    if (!Object.keys(update).length) {
+      return res.status(400).json({ error: 'No task changes were provided' });
+    }
+
+    update.updated_at = new Date().toISOString();
+    const { data: updated, error: updateError } = await table('yt_x_tasks').update(update)
+      .eq('id', task.id)
+      .eq('user_id', req.user.id)
+      .select('*')
+      .single();
+    if (updateError) throw updateError;
+    res.json(updated);
+  } catch (error) {
+    res.status(400).json({ error: socialErrorHint(error) });
+  }
+});
+
 // ---- Account table (YouTube + X) -------------------------------------------
 
 const ACCOUNT_TABLE_MIGRATION = 'supabase/migrations/015_youtube_manager_account_contacts.sql';
@@ -1832,14 +2011,13 @@ router.post('/api/accounts/overview/:kind/:id/open', requireUser, async (req, re
     if (!found) return res.status(404).json({ error: 'Account not found' });
     const { account } = found;
     if (account.is_dead) {
-      return res.status(400).json({ error: 'This account is marked as dead. Clear the Die flag before opening Chromium.' });
+      return res.status(400).json({ error: 'This account is marked as dead. Clear the Die flag before opening Chrome.' });
     }
     const isYoutube = req.params.kind === 'youtube';
     const proxy = await proxyForAccount(account, req.user.id);
-    const session = await startBrowserSession({
+    const result = await openPlainBrowser({
       userId: req.user.id,
       profileKey: isYoutube ? youtubeProfileKey(account) : xProfileKey(account),
-      kind: isYoutube ? 'google' : 'x',
       startUrl: isYoutube ? 'https://www.youtube.com/' : 'https://x.com/home',
       proxy
     });
@@ -1848,7 +2026,7 @@ router.post('/api/accounts/overview/:kind/:id/open', requireUser, async (req, re
         .update({ last_opened_at: new Date().toISOString(), updated_at: new Date().toISOString() })
         .eq('id', account.id).eq('user_id', req.user.id);
     }
-    res.status(201).json(session);
+    res.status(201).json(result);
   } catch (error) {
     res.status(400).json({ error: accountTableHint(error) });
   }

@@ -1,8 +1,50 @@
 import React, { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { api } from '../lib/supabase.js';
 
-const EMPTY_YOUTUBE = { accountId: '', videoId: '', title: '', scheduledAt: '' };
-const EMPTY_X = { accountId: '', videoId: '', content: '', scheduledAt: '' };
+function pad(value) {
+  return String(value).padStart(2, '0');
+}
+
+function formatLocalDateTime(date) {
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function defaultScheduledAt() {
+  const now = new Date();
+  now.setSeconds(0, 0);
+  return formatLocalDateTime(now);
+}
+
+function shiftScheduledDate(value, days) {
+  const date = value ? new Date(value) : new Date();
+  if (Number.isNaN(date.getTime())) return defaultScheduledAt();
+  date.setDate(date.getDate() + days);
+  return formatLocalDateTime(date);
+}
+
+function toLocalDateTimeInput(iso) {
+  if (!iso) return defaultScheduledAt();
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return defaultScheduledAt();
+  return formatLocalDateTime(date);
+}
+
+function emptyYoutubeForm() {
+  return { accountId: '', videoId: '', title: '', scheduledAt: defaultScheduledAt() };
+}
+
+function emptyXForm() {
+  return { accountId: '', videoId: '', content: '', scheduledAt: defaultScheduledAt() };
+}
+
+function ScheduleField({ value, onChange }) {
+  return <div className="schedule-field">
+    <button type="button" className="secondary-button" aria-label="Previous day" onClick={() => onChange(shiftScheduledDate(value, -1))}>-</button>
+    <input type="datetime-local" value={value} onChange={event => onChange(event.target.value)} />
+    <button type="button" className="secondary-button" aria-label="Next day" onClick={() => onChange(shiftScheduledDate(value, 1))}>+</button>
+  </div>;
+}
 
 function previewText(task) {
   if (task.platform === 'x') {
@@ -18,8 +60,9 @@ export default function Tasks() {
   const [accounts, setAccounts] = useState([]);
   const [xAccounts, setXAccounts] = useState([]);
   const [videos, setVideos] = useState([]);
-  const [ytForm, setYtForm] = useState(EMPTY_YOUTUBE);
-  const [xForm, setXForm] = useState(EMPTY_X);
+  const [ytForm, setYtForm] = useState(emptyYoutubeForm);
+  const [xForm, setXForm] = useState(emptyXForm);
+  const [editingTask, setEditingTask] = useState(null);
   const [notice, setNotice] = useState(null);
   const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -64,21 +107,23 @@ export default function Tasks() {
 
   async function submitYoutube(event) {
     event.preventDefault();
+    const editing = editingTask?.platform === 'youtube';
     setSaving(true);
     setNotice(null);
     try {
-      await api('/api/tasks', {
-        method: 'POST',
+      await api(editing ? `/api/tasks/${encodeURIComponent(editingTask.id)}` : '/api/tasks', {
+        method: editing ? 'PATCH' : 'POST',
         body: JSON.stringify({
           ...ytForm,
           scheduledAt: ytForm.scheduledAt ? new Date(ytForm.scheduledAt).toISOString() : null
         })
       });
-      setYtForm(EMPTY_YOUTUBE);
-      setNotice({ type: 'success', text: 'YouTube upload task created.' });
+      setEditingTask(null);
+      setYtForm(emptyYoutubeForm());
+      setNotice({ type: 'success', text: editing ? 'YouTube upload task updated.' : 'YouTube upload task created.' });
       await load();
     } catch (error) {
-      setNotice({ type: 'error', text: error.message || 'Could not create the upload task.' });
+      setNotice({ type: 'error', text: error.message || 'Could not save the upload task.' });
     } finally {
       setSaving(false);
     }
@@ -90,11 +135,12 @@ export default function Tasks() {
       setNotice({ type: 'error', text: 'Add post text or attach a video.' });
       return;
     }
+    const editing = editingTask?.platform === 'x';
     setSaving(true);
     setNotice(null);
     try {
-      await api('/api/x/tasks', {
-        method: 'POST',
+      await api(editing ? `/api/x/tasks/${encodeURIComponent(editingTask.id)}` : '/api/x/tasks', {
+        method: editing ? 'PATCH' : 'POST',
         body: JSON.stringify({
           accountId: xForm.accountId,
           content: xForm.content,
@@ -102,14 +148,51 @@ export default function Tasks() {
           scheduledAt: xForm.scheduledAt ? new Date(xForm.scheduledAt).toISOString() : null
         })
       });
-      setXForm(EMPTY_X);
-      setNotice({ type: 'success', text: 'X post task created.' });
+      setEditingTask(null);
+      setXForm(emptyXForm());
+      setNotice({ type: 'success', text: editing ? 'X post task updated.' : 'X post task created.' });
       await load();
     } catch (error) {
-      setNotice({ type: 'error', text: error.message || 'Could not create the X task.' });
+      setNotice({ type: 'error', text: error.message || 'Could not save the X task.' });
     } finally {
       setSaving(false);
     }
+  }
+
+  function startEdit(task) {
+    setNotice(null);
+    setPlatform(task.platform);
+    setEditingTask(task);
+    if (task.platform === 'x') {
+      setYtForm(emptyYoutubeForm());
+      setXForm({
+        accountId: task.x_account_id || '',
+        videoId: task.video_id || '',
+        content: task.content || '',
+        scheduledAt: toLocalDateTimeInput(task.scheduled_at)
+      });
+    } else {
+      setXForm(emptyXForm());
+      setYtForm({
+        accountId: task.account_id || '',
+        videoId: task.video_id || '',
+        title: task.title || '',
+        scheduledAt: toLocalDateTimeInput(task.scheduled_at)
+      });
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function cancelEdit() {
+    if (editingTask?.platform === 'youtube') setYtForm(emptyYoutubeForm());
+    if (editingTask?.platform === 'x') setXForm(emptyXForm());
+    setEditingTask(null);
+  }
+
+  function changePlatform(event) {
+    const nextPlatform = event.target.value;
+    if (editingTask && editingTask.platform !== nextPlatform) cancelEdit();
+    setPlatform(nextPlatform);
   }
 
   async function cancel(task) {
@@ -124,16 +207,31 @@ export default function Tasks() {
     }
   }
 
+  async function retry(task) {
+    try {
+      const url = task.platform === 'x'
+        ? `/api/x/tasks/${encodeURIComponent(task.id)}/retry`
+        : `/api/tasks/${encodeURIComponent(task.id)}/retry`;
+      await api(url, { method: 'POST' });
+      await load();
+    } catch (error) {
+      setNotice({ type: 'error', text: error.message || 'Could not retry this task.' });
+    }
+  }
+
   return <>
     <header><h1>Upload tasks</h1></header>
     {loadError && <p className="error-message">{loadError}</p>}
+    {accounts.some(account => account.status === 'reauth_required') && <p className="error-message">
+      Some YouTube channels need Google authorization again. <Link to="/accounts">Reconnect in Ytb Accounts</Link>, then press Retry on failed tasks.
+    </p>}
     {notice && <p className={notice.type === 'success' ? 'success-message' : 'error-message'}>{notice.text}</p>}
 
     <section className="panel">
-      <h2>Create task</h2>
+      <h2>{editingTask ? 'Edit task' : 'Create task'}</h2>
       <div className="task-platform-picker">
         <label>Platform
-          <select value={platform} onChange={event => setPlatform(event.target.value)}>
+          <select value={platform} onChange={changePlatform}>
             <option value="youtube">YouTube upload</option>
             <option value="x">X post (API)</option>
           </select>
@@ -150,9 +248,12 @@ export default function Tasks() {
           {videos.map(video => <option key={video.id} value={video.id}>{video.title}</option>)}
         </select>
         <input required placeholder="YouTube title" value={ytForm.title} onChange={event => setYtForm({ ...ytForm, title: event.target.value })} />
-        <input type="datetime-local" value={ytForm.scheduledAt} onChange={event => setYtForm({ ...ytForm, scheduledAt: event.target.value })} />
+        <ScheduleField value={ytForm.scheduledAt} onChange={scheduledAt => setYtForm(current => ({ ...current, scheduledAt }))} />
         <p className="form-note">Công khai ngay khi đăng · Không dành cho trẻ em. Giới hạn 18+ (age restriction) phải bật thủ công trong YouTube Studio vì API không hỗ trợ.</p>
-        <button disabled={saving}>{saving ? 'Creating…' : 'Create task'}</button>
+        <div className="form-actions">
+          <button disabled={saving}>{saving ? 'Saving…' : editingTask?.platform === 'youtube' ? 'Save changes' : 'Create task'}</button>
+          {editingTask?.platform === 'youtube' && <button type="button" className="secondary-button" onClick={cancelEdit}>Cancel edit</button>}
+        </div>
       </form> : <form className="form" onSubmit={submitX}>
         <select required value={xForm.accountId} onChange={event => setXForm({ ...xForm, accountId: event.target.value })}>
           <option value="">Select X account</option>
@@ -173,8 +274,11 @@ export default function Tasks() {
             <option key={video.id} value={video.id}>{video.title}</option>
           ))}
         </select>
-        <input type="datetime-local" value={xForm.scheduledAt} onChange={event => setXForm({ ...xForm, scheduledAt: event.target.value })} />
-        <button disabled={saving}>{saving ? 'Creating…' : 'Create X task'}</button>
+        <ScheduleField value={xForm.scheduledAt} onChange={scheduledAt => setXForm(current => ({ ...current, scheduledAt }))} />
+        <div className="form-actions">
+          <button disabled={saving}>{saving ? 'Saving…' : editingTask?.platform === 'x' ? 'Save changes' : 'Create X task'}</button>
+          {editingTask?.platform === 'x' && <button type="button" className="secondary-button" onClick={cancelEdit}>Cancel edit</button>}
+        </div>
         <small>
           The scheduler posts with the X API using the account's OAuth token and its assigned proxy.
           Connect the account from the X accounts tab first.
@@ -192,7 +296,11 @@ export default function Tasks() {
           <p>{task.accountLabel} · {task.status.replaceAll('_', ' ')} · {task.scheduled_at ? new Date(task.scheduled_at).toLocaleString() : 'Immediately when processed'}</p>
           {task.last_error && <p className="error">{task.last_error}</p>}
         </div>
-        {task.status === 'pending' && <button onClick={() => cancel(task)}>Cancel</button>}
+        <div className="task-actions">
+          {['pending', 'failed'].includes(task.status) && <button className="secondary-button" onClick={() => startEdit(task)}>Edit</button>}
+          {task.status === 'pending' && <button onClick={() => cancel(task)}>Cancel</button>}
+          {task.status === 'failed' && <button onClick={() => retry(task)}>Retry</button>}
+        </div>
       </article>)}
     </section>
     {!tasks.length && <p>No tasks yet.</p>}

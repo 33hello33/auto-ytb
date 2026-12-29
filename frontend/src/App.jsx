@@ -69,7 +69,7 @@ export default function App() {
       <Link className={location.pathname === '/accounts' ? 'active' : ''} to="/accounts">Ytb Accounts</Link>
       <Link className={location.pathname === '/x' ? 'active' : ''} to="/x">X accounts</Link>
       <Link className={location.pathname === '/accounts-table' ? 'active' : ''} to="/accounts-table">Bảng tài khoản</Link>
-      <Link className={location.pathname === '/browser' ? 'active' : ''} to="/browser">Chromium</Link>
+      <Link className={location.pathname === '/browser' ? 'active' : ''} to="/browser">Chrome</Link>
       <Link className={location.pathname === '/videos' ? 'active' : ''} to="/videos">Video library</Link>
       <Link className={location.pathname === '/tasks' ? 'active' : ''} to="/tasks">Upload tasks</Link>
       <Link className={location.pathname === '/settings' ? 'active' : ''} to="/settings">Settings</Link>

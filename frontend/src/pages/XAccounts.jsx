@@ -200,8 +200,8 @@ export default function XAccounts() {
     <section className="panel">
       <h2>Cách hoạt động</h2>
       <p>
-        Upload tasks đăng bài bằng <strong>X API v2</strong> với token OAuth 2.0 của từng tài khoản, không mở Chromium.
-        Chromium chỉ dùng ở tab Chromium để đăng ký Gmail/Google thủ công.
+        Upload tasks đăng bài bằng <strong>X API v2</strong> với token OAuth 2.0 của từng tài khoản, không mở Chrome.
+        Tab Chrome chỉ dùng để đăng ký/đăng nhập Gmail hoặc Google thủ công.
       </p>
       <p>
         Cần cấu hình <code>X_CLIENT_ID</code>, <code>X_CLIENT_SECRET</code>, <code>X_REDIRECT_URI</code> ở

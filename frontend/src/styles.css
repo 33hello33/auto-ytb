@@ -31,3 +31,5 @@
 .sync-result-list{margin:0;padding-left:18px;color:#475569;font-size:13px}.sync-result-list li{margin:4px 0}
 
 .form-note{margin:0;font-size:13px;color:#475569}
+
+.schedule-field{display:flex;align-items:center;gap:8px}.schedule-field input{flex:1;min-width:0}.schedule-field button{padding:10px 12px;min-width:42px}.task-actions{display:flex;gap:8px}.form-actions{display:flex;gap:8px;align-items:center}

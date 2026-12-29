@@ -10,22 +10,52 @@ export const supabase = supabaseUrl && supabaseKey
 const nodeApiBase = import.meta.env.VITE_API_BASE_URL?.trim().replace(/\/+$/, '');
 export const apiBase = nodeApiBase || (import.meta.env.DEV ? 'http://localhost:3001' : '');
 
+const sleep = ms => new Promise(resolvePromise => setTimeout(resolvePromise, ms));
+
+async function authHeaders() {
+  if (!supabase) return {};
+  try {
+    const session = (await supabase.auth.getSession()).data?.session;
+    return session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {};
+  } catch {
+    return {};
+  }
+}
+
 export async function api(path, options = {}) {
   if (!apiBase) {
     throw new Error('Set VITE_API_BASE_URL to the deployed Node backend URL.');
   }
 
-  const session = supabase ? (await supabase.auth.getSession()).data?.session : null;
-  const response = await fetch(`${apiBase}${path}`, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
-      ...(options.headers || {})
+  const method = (options.method || 'GET').toUpperCase();
+  const maxAttempts = method === 'GET' || method === 'HEAD' ? 3 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const auth = await authHeaders();
+    let response;
+    try {
+      response = await fetch(`${apiBase}${path}`, {
+        ...options,
+        headers: {
+          'Content-Type': 'application/json',
+          ...auth,
+          ...(options.headers || {})
+        }
+      });
+    } catch {
+      if (attempt + 1 < maxAttempts) {
+        await sleep(400 * (attempt + 1));
+        continue;
+      }
+      break;
     }
-  });
-  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'Request failed');
-  return response.json();
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.error || `Request failed (${response.status})`);
+    }
+    if (response.status === 204) return null;
+    return response.json();
+  }
+  throw new Error(`Could not reach the backend at ${apiBase}. Check that the backend is running, then try again.`);
 }
 
 export async function authToken() {

@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../lib/supabase.js';
-import BrowserViewer from '../components/BrowserViewer.jsx';
 
 const KIND_LABELS = {
   google: 'Google / Gmail',
@@ -18,8 +17,6 @@ export default function Browser() {
   const [status, setStatus] = useState(null);
   const [profiles, setProfiles] = useState([]);
   const [proxies, setProxies] = useState([]);
-  const [sessions, setSessions] = useState([]);
-  const [active, setActive] = useState(null);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
@@ -29,48 +26,34 @@ export default function Browser() {
     const results = await Promise.allSettled([
       api('/api/browser/status'),
       api('/api/browser/profiles'),
-      api('/api/proxies'),
-      api('/api/browser/sessions')
+      api('/api/proxies')
     ]);
-    const [engine, nextProfiles, nextProxies, nextSessions] = results;
+    const [engine, nextProfiles, nextProxies] = results;
     if (engine.status === 'fulfilled') setStatus(engine.value);
     setProfiles(nextProfiles.status === 'fulfilled' ? nextProfiles.value : []);
     setProxies(nextProxies.status === 'fulfilled' ? nextProxies.value : []);
-    setSessions(nextSessions.status === 'fulfilled' ? nextSessions.value : []);
     const failure = results.find(result => result.status === 'rejected');
     setError(failure ? failure.reason.message : '');
   }
 
   useEffect(() => {
-    const sessionId = new URLSearchParams(window.location.search).get('session');
-    load().then(async () => {
-      if (!sessionId) return;
-      const running = await api('/api/browser/sessions').catch(() => []);
-      const match = running.find(session => session.id === sessionId);
-      if (match) {
-        setActive(match);
-        window.history.replaceState({}, '', window.location.pathname);
-      }
-    }).catch(() => {});
+    load().catch(() => {});
   }, []);
 
-  async function openProfile(profile, options = {}) {
+  async function openProfile(profile) {
     setBusy(profile.id);
     setError('');
     setMessage('');
     try {
-      const session = await api('/api/browser/sessions', {
+      const result = await api('/api/browser/plain', {
         method: 'POST',
-        body: JSON.stringify({
-          profileKey: profile.profile_key,
-          kind: profile.kind,
-          startUrl: profile.start_url || DEFAULT_URLS[profile.kind] || DEFAULT_URLS.generic,
-          proxyId: profile.proxy_id || null
-        })
+        body: JSON.stringify({ profileId: profile.id })
       });
-      setActive(session);
-      if (!options.silent) setMessage(`Đã mở Chromium cho ${profile.name}.`);
-      await load();
+      const proxy = proxies.find(item => item.id === profile.proxy_id);
+      const syncInfo = [result.locale ? `ngôn ngữ ${result.locale}` : null, result.timezone ? `múi giờ ${result.timezone}` : null]
+        .filter(Boolean)
+        .join(', ');
+      setMessage(`Đã mở Chrome thường cho ${profile.name}${proxy ? ` qua proxy ${proxy.name}` : ' (không proxy)'}${syncInfo ? ` (${syncInfo})` : ''}.`);
     } catch (openError) {
       setError(openError.message);
     } finally {
@@ -95,9 +78,15 @@ export default function Browser() {
         })
       });
       setForm({ name: '', kind: 'google', startUrl: '', proxyId: '', notes: '' });
+      const result = await api('/api/browser/plain', {
+        method: 'POST',
+        body: JSON.stringify({ profileId: profile.id })
+      });
       await load();
-      await openProfile(profile, { silent: true });
-      setMessage(`Đã tạo hồ sơ ${profile.name} và mở Chromium.`);
+      const syncInfo = [result.locale ? `ngôn ngữ ${result.locale}` : null, result.timezone ? `múi giờ ${result.timezone}` : null]
+        .filter(Boolean)
+        .join(', ');
+      setMessage(`Đã tạo hồ sơ ${profile.name} và mở Chrome${syncInfo ? ` (${syncInfo})` : ''}.`);
     } catch (createError) {
       setError(createError.message);
     } finally {
@@ -111,7 +100,7 @@ export default function Browser() {
     setMessage('');
     try {
       const startUrl = form.startUrl || DEFAULT_URLS[form.kind];
-      const session = await api('/api/browser/sessions', {
+      const result = await api('/api/browser/plain', {
         method: 'POST',
         body: JSON.stringify({
           profileKey: `quick-${form.kind}`,
@@ -120,48 +109,10 @@ export default function Browser() {
           proxyId: form.proxyId || null
         })
       });
-      setActive(session);
-      setMessage('Đã mở Chromium bằng hồ sơ nhanh.');
-      await load();
-    } catch (openError) {
-      setError(openError.message);
-    } finally {
-      setBusy('');
-    }
-  }
-
-  async function openPlainProfile(profile) {
-    setBusy(`plain-${profile.id}`);
-    setError('');
-    setMessage('');
-    try {
-      await api('/api/browser/plain', {
-        method: 'POST',
-        body: JSON.stringify({ profileId: profile.id })
-      });
-      setMessage(`Đã mở ${profile.name} bằng Chrome thường (không live view). Thao tác trực tiếp trên cửa sổ Chrome; cookie vẫn lưu vào cùng hồ sơ.`);
-    } catch (openError) {
-      setError(openError.message);
-    } finally {
-      setBusy('');
-    }
-  }
-
-  async function quickPlainOpen() {
-    setBusy('plain-quick');
-    setError('');
-    setMessage('');
-    try {
-      await api('/api/browser/plain', {
-        method: 'POST',
-        body: JSON.stringify({
-          profileKey: `quick-${form.kind}`,
-          kind: form.kind,
-          startUrl: form.startUrl || DEFAULT_URLS[form.kind],
-          proxyId: form.proxyId || null
-        })
-      });
-      setMessage('Đã mở Chrome thường với hồ sơ nhanh (không live view).');
+      const syncInfo = [result.locale ? `ngôn ngữ ${result.locale}` : null, result.timezone ? `múi giờ ${result.timezone}` : null]
+        .filter(Boolean)
+        .join(', ');
+      setMessage(`Đã mở Chrome thường bằng hồ sơ nhanh${syncInfo ? ` (${syncInfo})` : ''}.`);
     } catch (openError) {
       setError(openError.message);
     } finally {
@@ -187,7 +138,7 @@ export default function Browser() {
   }
 
   async function removeProfile(profile) {
-    if (!window.confirm(`Xóa hồ sơ ${profile.name}? Phiên đăng nhập đã lưu trong Chromium sẽ bị xóa.`)) return;
+    if (!window.confirm(`Xóa hồ sơ ${profile.name}? Phiên đăng nhập đã lưu trong Chrome sẽ bị xóa.`)) return;
     setBusy(profile.id);
     setError('');
     try {
@@ -201,22 +152,9 @@ export default function Browser() {
     }
   }
 
-  async function stopSession(session) {
-    setBusy(session.id);
-    try {
-      await api(`/api/browser/sessions/${encodeURIComponent(session.id)}/stop`, { method: 'POST' });
-    } catch (stopError) {
-      setError(stopError.message);
-    } finally {
-      setBusy('');
-      if (active?.id === session.id) setActive(null);
-      await load();
-    }
-  }
-
   return <>
     <header>
-      <h1>Chromium trực tiếp</h1>
+      <h1>Chrome</h1>
       <button onClick={load}>Làm mới</button>
     </header>
     {message && <p className="success-message">{message}</p>}
@@ -225,24 +163,16 @@ export default function Browser() {
     {status && !status.available && (
       <section className="connection-banner connection-error">
         <div>
-          <strong>Không tìm thấy Chrome/Chromium</strong>
+          <strong>Không tìm thấy Chrome</strong>
           <p>Cài Google Chrome hoặc đặt CHROME_PATH trong backend/.env trỏ tới chrome.exe, rồi khởi động lại backend.</p>
         </div>
       </section>
     )}
 
-    {active && <section className="panel browser-panel">
-      <div className="browser-panel-head">
-        <h2>Đang mở: {active.profileKey}</h2>
-        <span className="status">Proxy: {proxies.find(proxy => proxy.id === active.proxyId)?.name || 'Trực tiếp (không proxy)'}</span>
-      </div>
-      <BrowserViewer session={active} onClose={() => { setActive(null); load(); }} />
-    </section>}
-
     <section className="panel">
-      <h2>Tạo hồ sơ Chromium</h2>
+      <h2>Tạo hồ sơ Chrome</h2>
       <p>Mỗi hồ sơ giữ cookie và phiên đăng nhập riêng trong thư mục trình duyệt. Dùng proxy SOCKS5 để đăng nhập Google hoặc tạo Gmail, sau đó có thể mở tiếp TikTok, X, Facebook trong cùng hồ sơ.</p>
-      <p className="browser-hint">Dùng <strong>Chrome thường</strong> khi cần đăng ký/đăng nhập thủ công (như tạo tài khoản X): cửa sổ Chrome mở trực tiếp không qua remote-debugging/live view nên không bị gắn cờ automation. Đóng cửa sổ Chrome thường trước khi mở lại hồ sơ đó ở chế độ live view.</p>
+      <p className="browser-hint">Hồ sơ được mở bằng <strong>Chrome thường</strong> (cửa sổ trực tiếp, không qua Chromium/live view) với proxy đã gán, đồng thời tự đồng bộ ngôn ngữ và múi giờ theo quốc gia của proxy.</p>
       <form className="form proxy-form" onSubmit={createProfile}>
         <input
           required
@@ -275,36 +205,14 @@ export default function Browser() {
         <button type="button" className="secondary-button" disabled={busy === 'quick'} onClick={quickOpen}>
           {busy === 'quick' ? 'Đang mở…' : 'Mở nhanh (không lưu hồ sơ)'}
         </button>
-        <button type="button" className="secondary-button" disabled={busy === 'plain-quick'} onClick={quickPlainOpen}>
-          {busy === 'plain-quick' ? 'Đang mở…' : 'Mở Chrome thường (không live view)'}
-        </button>
       </form>
       {!proxies.length && <p className="browser-hint">Chưa có proxy. Tạo proxy SOCKS5 ở tab YouTube accounts trước để tránh dùng IP thật.</p>}
     </section>
-
-    {sessions.length > 0 && <section className="panel">
-      <h2>Đang chạy</h2>
-      <div className="list">
-        {sessions.map(session => (
-          <article key={session.id}>
-            <div className="channel-info">
-              <strong>{session.profileKey}</strong>
-              <small>{KIND_LABELS[session.kind] || session.kind} · {session.url}</small>
-            </div>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button onClick={() => setActive(session)}>Xem</button>
-              <button className="secondary-button" disabled={busy === session.id} onClick={() => stopSession(session)}>Dừng</button>
-            </div>
-          </article>
-        ))}
-      </div>
-    </section>}
 
     <section className="panel">
       <h2>Hồ sơ đã lưu</h2>
       <div className="list">
         {profiles.map(profile => {
-          const running = sessions.find(session => session.profileKey === profile.profileKey);
           const proxy = proxies.find(item => item.id === profile.proxy_id);
           return <article key={profile.id}>
             <div className="channel-info">
@@ -329,18 +237,15 @@ export default function Browser() {
               </label>
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button disabled={busy === profile.id} onClick={() => (running ? setActive(running) : openProfile(profile))}>
-                {running ? 'Xem' : 'Mở'}
-              </button>
-              <button className="secondary-button" disabled={busy === `plain-${profile.id}`} onClick={() => openPlainProfile(profile)}>
-                {busy === `plain-${profile.id}` ? 'Đang mở…' : 'Chrome thường'}
+              <button disabled={busy === profile.id} onClick={() => openProfile(profile)}>
+                {busy === profile.id ? 'Đang mở…' : 'Mở Chrome'}
               </button>
               <button className="secondary-button" disabled={busy === profile.id} onClick={() => removeProfile(profile)}>Xóa</button>
             </div>
           </article>;
         })}
       </div>
-      {!profiles.length && !error && <p>Chưa có hồ sơ Chromium nào.</p>}
+      {!profiles.length && !error && <p>Chưa có hồ sơ Chrome nào.</p>}
     </section>
   </>;
 }

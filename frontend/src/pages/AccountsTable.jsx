@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
 import { api } from '../lib/supabase.js';
 
 const KIND_LABELS = { youtube: 'YouTube', x: 'X' };
@@ -15,7 +14,6 @@ function formatDate(value) {
 }
 
 export default function AccountsTable() {
-  const navigate = useNavigate();
   const [rows, setRows] = useState([]);
   const [drafts, setDrafts] = useState({});
   const [savedDrafts, setSavedDrafts] = useState({});
@@ -104,14 +102,17 @@ export default function AccountsTable() {
     }
   }
 
-  async function openChromium(row) {
+  async function openChrome(row) {
     const key = rowKey(row);
     setBusy(key);
     setError('');
     setMessage('');
     try {
-      const session = await api(`/api/accounts/overview/${row.kind}/${encodeURIComponent(row.id)}/open`, { method: 'POST' });
-      navigate(`/browser?session=${encodeURIComponent(session.id)}`);
+      const result = await api(`/api/accounts/overview/${row.kind}/${encodeURIComponent(row.id)}/open`, { method: 'POST' });
+      const syncInfo = [result.locale ? `ngôn ngữ ${result.locale}` : null, result.timezone ? `múi giờ ${result.timezone}` : null]
+        .filter(Boolean)
+        .join(', ');
+      setMessage(`Đã mở Chrome thường cho ${row.name}${row.proxyId ? ' qua proxy đã gán' : ' (không proxy)'}${syncInfo ? ` (${syncInfo})` : ''}.`);
     } catch (openError) {
       setError(openError.message);
     } finally {
@@ -127,7 +128,7 @@ export default function AccountsTable() {
     {message && <p className="success-message">{message}</p>}
     {error && <p className="error-message">{error}</p>}
     {chromium && !chromium.available && (
-      <p className="error-message">Không tìm thấy Chrome/Chromium. Cài Chrome hoặc đặt CHROME_PATH trong backend/.env.</p>
+      <p className="error-message">Không tìm thấy Chrome. Cài Chrome hoặc đặt CHROME_PATH trong backend/.env.</p>
     )}
 
     <section className="panel">
@@ -213,8 +214,8 @@ export default function AccountsTable() {
                 <td>{formatDate(row.createdAt)}</td>
                 <td>{row.posts}</td>
                 <td>
-                  <button disabled={isBusy} onClick={() => openChromium(row)}>
-                    {isBusy ? 'Đang mở…' : 'Mở Chromium'}
+                  <button disabled={isBusy} onClick={() => openChrome(row)}>
+                    {isBusy ? 'Đang mở…' : 'Mở Chrome'}
                   </button>
                 </td>
               </tr>;

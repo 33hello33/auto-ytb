@@ -234,7 +234,7 @@ export async function openPlainBrowser({ userId, profileKey, startUrl, proxy }) 
   }
   const key = safeSegment(profileKey);
   if ([...sessions.values()].some(session => session.userId === userId && session.profileKey === key && !session.closed)) {
-    throw new Error('Close the live Chromium session for this profile before opening normal Chrome.');
+    throw new Error('Close the live browser session for this profile before opening normal Chrome.');
   }
   const mapKey = `${userId}:${key}`;
   const running = plainBrowsers.get(mapKey);
@@ -244,12 +244,22 @@ export async function openPlainBrowser({ userId, profileKey, startUrl, proxy }) 
   const userDataDir = join(profilesRoot, safeSegment(userId), key);
   mkdirSync(userDataDir, { recursive: true });
 
+  const locale = localeForCountry(proxy?.country);
+  const timezone = timezoneForCountry(proxy?.country);
   const args = [
     '--no-first-run',
     '--no-default-browser-check',
+    '--disable-background-mode',
+    '--disable-quic',
+    '--no-pings',
+    '--disable-sync',
     `--user-data-dir=${userDataDir}`,
     '--window-size=1280,800'
   ];
+  if (locale) {
+    const language = locale.split('-')[0];
+    args.push(`--lang=${locale}`, `--accept-lang=${locale},${language}`);
+  }
   let bridge = null;
   try {
     if (proxy?.url) {
@@ -264,7 +274,7 @@ export async function openPlainBrowser({ userId, profileKey, startUrl, proxy }) 
         });
         args.push(`--proxy-server=http://127.0.0.1:${bridge.port}`);
       } else if (proxy.username) {
-        throw new Error('Normal Chrome mode supports authenticated SOCKS5 proxies only. Edit the proxy or use the live Chromium viewer.');
+        throw new Error('Normal Chrome mode supports authenticated SOCKS5 proxies only. Edit the proxy to use an unauthenticated HTTP/HTTPS proxy or use SOCKS5.');
       } else {
         args.push(`--proxy-server=${scheme}://${parsed.hostname}:${parsed.port}`);
       }
@@ -274,20 +284,69 @@ export async function openPlainBrowser({ userId, profileKey, startUrl, proxy }) 
         '--webrtc-ip-handling-policy=disable_non_proxied_udp'
       );
     }
-    // A normal Chrome window has no debugging port; drop any stale port file left by a live session.
+
+    // Timezone is OS-level in plain Chrome, so a silent local CDP connection applies the
+    // proxy country's timezone (and keeps it applied to newly opened tabs). No live view
+    // or automation switches are used, so navigator.webdriver stays false and the window
+    // remains a regular Chrome window.
+    const debugPort = timezone ? await freeLocalPort() : null;
+    if (debugPort) args.push(`--remote-debugging-port=${debugPort}`, '--remote-allow-origins=*');
     rmSync(join(userDataDir, 'devtools-port'), { force: true });
     args.push(startUrl || 'https://accounts.google.com/');
-    const child = spawn(executablePath, args, { stdio: 'ignore', detached: true });
+
+    const child = spawn(executablePath, args, {
+      stdio: 'ignore',
+      detached: true,
+      env: timezone && process.platform !== 'win32'
+        ? { ...process.env, TZ: timezone }
+        : process.env
+    });
     child.unref();
-    const entry = { child, bridge, startedAt: new Date().toISOString() };
+    const entry = { child, bridge, browser: null, startedAt: new Date().toISOString() };
     plainBrowsers.set(mapKey, entry);
     const cleanup = () => {
       if (plainBrowsers.get(mapKey) === entry) plainBrowsers.delete(mapKey);
+      try { entry.browser?.disconnect(); } catch { /* ignore */ }
+      entry.browser = null;
       bridge?.close().catch(() => {});
     };
     child.once('exit', cleanup);
     child.once('error', cleanup);
-    return { started: true, profileKey: key, pid: child.pid, startedAt: entry.startedAt };
+
+    if (debugPort) {
+      try {
+        await waitForDevtools(debugPort, 30000);
+        const browser = await puppeteer.connect({
+          browserURL: `http://127.0.0.1:${debugPort}`,
+          defaultViewport: null
+        });
+        entry.browser = browser;
+        const applyTimezone = async page => {
+          try { await page.emulateTimezone(timezone); } catch { /* ignore */ }
+        };
+        for (const page of await browser.pages().catch(() => [])) await applyTimezone(page);
+        browser.on('targetcreated', target => {
+          if (target.type() !== 'page') return;
+          target.page().then(applyTimezone).catch(() => {});
+        });
+        browser.on('disconnected', () => {
+          if (entry.browser === browser) entry.browser = null;
+        });
+      } catch (error) {
+        cleanup();
+        stopChrome(child);
+        throw new Error(`Could not start Chrome for this profile (${error.message}). Close any Chrome window using this profile folder and try again.`);
+      }
+    }
+
+    return {
+      started: true,
+      profileKey: key,
+      pid: child.pid,
+      startedAt: entry.startedAt,
+      locale: locale || null,
+      timezone: timezone || null
+    };
   } catch (error) {
     await bridge?.close().catch(() => {});
     throw error;

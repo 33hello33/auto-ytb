@@ -1,6 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { api } from '../lib/supabase.js';
-import BrowserViewer from '../components/BrowserViewer.jsx';
 
 const emptyProxyForm = { name: '', proxyType: 'http', host: '', port: '', username: '', password: '', country: '' };
 
@@ -24,10 +23,8 @@ export default function Accounts() {
   const [savingProxy, setSavingProxy] = useState(false);
   const [browserStatus, setBrowserStatus] = useState(null);
   const [chromiumProfiles, setChromiumProfiles] = useState([]);
-  const [chromiumTarget, setChromiumTarget] = useState('key:quick-google');
+  const [chromiumTarget, setChromiumTarget] = useState('');
   const [connecting, setConnecting] = useState(false);
-  const [oauthSession, setOauthSession] = useState(null);
-  const oauthHandledRef = useRef(false);
   const [editingProxyId, setEditingProxyId] = useState('');
   const [proxyForm, setProxyForm] = useState({ ...emptyProxyForm });
 
@@ -46,7 +43,13 @@ export default function Accounts() {
     setProxies(proxyResult.status === 'fulfilled' ? proxyResult.value : []);
     setGoogleClients(clientList);
     if (engineResult.status === 'fulfilled') setBrowserStatus(engineResult.value);
-    setChromiumProfiles(profileResult.status === 'fulfilled' ? profileResult.value : []);
+    const profileList = profileResult.status === 'fulfilled' ? profileResult.value : [];
+    const proxyList = proxyResult.status === 'fulfilled' ? proxyResult.value : [];
+    setChromiumProfiles(profileList);
+    const googleProfiles = profileList.filter(profile => profile.kind !== 'x');
+    const firstGoogleProfile = googleProfiles.find(profile => proxyList.some(proxy => proxy.id === profile.proxy_id && proxy.status === 'active'))
+      || googleProfiles[0];
+    setChromiumTarget(current => current || (firstGoogleProfile ? `id:${firstGoogleProfile.id}` : 'key:quick-google'));
     const configStatus = statusResult.status === 'fulfilled' ? statusResult.value : null;
     if (clientList.length && configStatus && !configStatus.googleOAuth) {
       setOauthClientId(current => current || clientList[0].id);
@@ -64,54 +67,42 @@ export default function Accounts() {
     }
   }, []);
 
-  async function connect() {
+  async function connect(account = null) {
     setError('');
     setMessage('');
     setConnecting(true);
     try {
-      if (browserStatus?.available) {
-        const [kind, value] = chromiumTarget.split(':');
-        const body = { clientId: oauthClientId || null };
-        if (kind === 'id') body.profileId = value;
-        else body.profileKey = value;
-        const result = await api('/api/youtube/oauth/chromium', {
-          method: 'POST',
-          body: JSON.stringify(body)
-        });
-        oauthHandledRef.current = false;
-        setOauthSession(result);
-        setMessage('Chọn tài khoản Google trong Chromium bên dưới và cấp quyền YouTube.');
-      } else {
+      if (!browserStatus?.available) {
         const path = oauthClientId
           ? `/api/youtube/oauth/start?clientId=${encodeURIComponent(oauthClientId)}`
           : '/api/youtube/oauth/start';
         const { url } = await api(path);
         window.location.assign(url);
+        return;
       }
+      const body = { clientId: oauthClientId || null };
+      const target = chromiumTarget || 'key:quick-google';
+      const [kind, value] = target.split(':');
+      if (kind === 'id') body.profileId = value;
+      else body.profileKey = value;
+      if (account) body.accountId = account.id;
+      const result = await api('/api/youtube/oauth/chrome', {
+        method: 'POST',
+        body: JSON.stringify(body)
+      });
+      const syncInfo = [result.locale ? `ngôn ngữ ${result.locale}` : null, result.timezone ? `múi giờ ${result.timezone}` : null]
+        .filter(Boolean)
+        .join(', ');
+      const selectedProfile = kind === 'id' ? chromiumProfiles.find(profile => profile.id === value) : null;
+      const profileLabel = selectedProfile?.name || 'quick-google';
+      setMessage(`${account
+        ? `Đã mở Chrome thường bằng hồ sơ "${profileLabel}" cho kênh ${account.channel_title}`
+        : `Đã mở Chrome thường bằng hồ sơ "${profileLabel}"`}${syncInfo ? ` (${syncInfo})` : ''}. Đăng nhập Google trong cửa sổ Chrome vừa mở, sau đó bấm Refresh channels.`);
     } catch (connectError) {
       setError(connectError.message);
     } finally {
       setConnecting(false);
     }
-  }
-
-  function handleBrowserUrl(url) {
-    const current = oauthSession;
-    if (!current || oauthHandledRef.current) return;
-    let parsed;
-    try {
-      parsed = new URL(url);
-    } catch {
-      return;
-    }
-    if (parsed.pathname !== '/accounts' || !parsed.searchParams.has('oauth')) return;
-    oauthHandledRef.current = true;
-    setOauthSession(null);
-    setMessage(oauthMessages[parsed.searchParams.get('oauth')] || 'Google authorization finished.');
-    if (!current.reused) {
-      api(`/api/browser/sessions/${encodeURIComponent(current.session.id)}/stop`, { method: 'POST' }).catch(() => {});
-    }
-    load();
   }
 
   async function refresh() {
@@ -278,31 +269,23 @@ export default function Accounts() {
     {browserStatus?.available && <select
       value={chromiumTarget}
       onChange={event => setChromiumTarget(event.target.value)}
-      title="Chromium profile used for Google sign-in"
+      title="Chrome profile used for Add account and Reconnect"
       style={{ padding: '8px', border: '1px solid #d1d5db', borderRadius: 8 }}
     >
-      <option value="key:quick-google">Chromium: quick-google (hồ sơ nhanh)</option>
-      {chromiumProfiles.filter(profile => profile.kind !== 'x').map(profile => (
-        <option key={profile.id} value={`id:${profile.id}`}>Chromium: {profile.name}</option>
-      ))}
+      {!chromiumTarget && <option value="">Chọn hồ sơ Chrome…</option>}
+      <option value="key:quick-google">Chrome: quick-google (hồ sơ nhanh, không proxy)</option>
+      {chromiumProfiles.filter(profile => profile.kind !== 'x').map(profile => {
+        const proxy = proxies.find(item => item.id === profile.proxy_id);
+        return <option key={profile.id} value={`id:${profile.id}`}>
+          Chrome: {profile.name} · {proxy ? proxy.name : 'không proxy'}
+        </option>;
+      })}
     </select>}
     <button onClick={refresh} disabled={refreshing}>{refreshing ? 'Refreshing…' : 'Refresh channels'}</button>
-    <button onClick={connect} disabled={connecting}>{connecting ? 'Đang mở Google…' : 'Add YouTube account'}</button>
+    <button onClick={() => connect()} disabled={connecting}>{connecting ? 'Đang mở Google…' : 'Add YouTube account'}</button>
   </div></header>
     {message && <p className="success-message">{message}</p>}
     {error && <p className="error">{error}</p>}
-    {oauthSession && <section className="panel browser-panel">
-      <div className="browser-panel-head">
-        <h2>Đăng nhập Google trong Chromium</h2>
-        <span className="status">{oauthSession.clientName}</span>
-      </div>
-      <p>Chọn tài khoản Google đã đăng nhập trong hồ sơ Chromium này và đồng ý quyền YouTube. Kênh sẽ tự cập nhật sau khi hoàn tất.</p>
-      <BrowserViewer
-        session={oauthSession.session}
-        onClose={() => setOauthSession(null)}
-        onUrlChange={handleBrowserUrl}
-      />
-    </section>}
     <section className="panel">
       <h2>Channel proxies</h2>
       <p>HTTP, HTTPS, and SOCKS5 proxies are used by the backend for YouTube API calls and scheduled uploads after assignment. Google sign-in and the initial OAuth callback run directly, not through this proxy.</p>
@@ -349,6 +332,7 @@ export default function Accounts() {
           </select>
         </label>
         <div className="channel-actions" style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+          {['reauth_required', 'access_lost'].includes(account.status) && <button onClick={() => connect(account)} disabled={connecting || busyAccountId === account.id}>{connecting ? 'Đang mở Google…' : 'Reconnect'}</button>}
           <button onClick={() => checkStatus(account)} disabled={busyAccountId === account.id}>Check status</button>
           <button onClick={() => syncStats(account)} disabled={syncingId === account.id || busyAccountId === account.id}>{syncingId === account.id ? 'Syncing…' : 'Sync stats'}</button>
           <button className="secondary-button" onClick={() => remove(account)} disabled={busyAccountId === account.id}>Remove</button>

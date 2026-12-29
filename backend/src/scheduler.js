@@ -1,7 +1,6 @@
 import { table } from './supabase.js';
 import { config } from './config.js';
-import { decryptSecret } from './crypto.js';
-import { oauthClient, youtubeClient, resolveGoogleCredentials } from './oauth.js';
+import { oauthClient, youtubeClient, refreshConnection, isInvalidGrant, setConnectionStatus } from './oauth.js';
 import { getObject } from './r2.js';
 import { proxyForAccount } from './proxy.js';
 import { postXTask } from './xApi.js';
@@ -44,34 +43,43 @@ async function processTask(task) {
   if (!connection) throw new Error('OAuth connection for the selected channel is missing');
 
   const proxy = await proxyForAccount(account, task.user_id);
-  const refreshToken = decryptSecret(connection.encrypted_refresh_token);
-  if (!refreshToken) throw new Error('Google refresh token is missing');
-  const credentials = await resolveGoogleCredentials({ userId: task.user_id, clientRowId: connection.oauth_client_id });
-  const client = oauthClient(proxy?.url, credentials);
-  client.setCredentials({ refresh_token: refreshToken });
+  const accessToken = await refreshConnection(connection, task.user_id, proxy?.url);
+  const client = oauthClient(proxy?.url);
+  client.setCredentials({ access_token: accessToken });
   const object = await getObject(video.file_path);
   const youtube = youtubeClient(client, proxy?.url);
 
   await table('yt_upload_tasks').update({ status: 'uploading', updated_at: new Date().toISOString() }).eq('id', task.id);
   await log(task, 'info', 'Starting YouTube upload');
 
-  const response = await youtube.videos.insert({
-    part: ['snippet', 'status'],
-    notifySubscribers: false,
-    requestBody: {
-      snippet: { title: task.title, description: task.description || '', tags: task.tags || [], categoryId: task.category_id || '22' },
-      // Publish immediately as public and not made for kids. YouTube decides age
-      // restrictions itself; the Data API cannot set ytRating on upload.
-      status: {
-        privacyStatus: 'public',
-        selfDeclaredMadeForKids: false
-      }
-    },
-    media: { mimeType: video.mime_type || 'video/*', body: object.Body }
-  });
+  let response;
+  try {
+    response = await youtube.videos.insert({
+      part: ['snippet', 'status'],
+      notifySubscribers: false,
+      requestBody: {
+        snippet: { title: task.title, description: task.description || '', tags: task.tags || [], categoryId: task.category_id || '22' },
+        // Publish immediately as public and not made for kids. YouTube decides age
+        // restrictions itself; the Data API cannot set ytRating on upload.
+        status: {
+          privacyStatus: 'public',
+          selfDeclaredMadeForKids: false
+        }
+      },
+      media: { mimeType: video.mime_type || 'video/*', body: object.Body }
+    });
+  } catch (error) {
+    if (isInvalidGrant(error)) {
+      await setConnectionStatus(connection, task.user_id, 'reauth_required');
+      const reauthError = new Error('Google authorization expired or was revoked');
+      reauthError.code = 'reauth_required';
+      throw reauthError;
+    }
+    throw error;
+  }
 
   await table('yt_upload_tasks').update({
-    status: 'completed', youtube_video_id: response.data.id, uploaded_at: new Date().toISOString(), updated_at: new Date().toISOString()
+    status: 'completed', youtube_video_id: response.data.id, uploaded_at: new Date().toISOString(), updated_at: new Date().toISOString(), last_error: null
   }).eq('id', task.id);
   if (proxy) {
     const { error: proxyError } = await table('yt_proxies').update({
@@ -95,14 +103,18 @@ async function pollYoutubeTasks() {
   for (const task of tasks || []) {
     try { await processTask(task); }
     catch (error) {
-      const retryCount = task.retry_count + 1;
+      const reauthRequired = error?.code === 'reauth_required' || isInvalidGrant(error);
+      const retryCount = Number(task.retry_count || 0) + 1;
+      const message = reauthRequired
+        ? `${error.message || 'Google authorization expired or was revoked'}. Click Reconnect in Ytb Accounts, complete Google sign-in, then retry this task.`
+        : error.message;
       await table('yt_upload_tasks').update({
-        status: retryCount >= 3 ? 'failed' : 'pending',
-        retry_count: retryCount,
-        last_error: error.message,
+        status: reauthRequired || retryCount >= 3 ? 'failed' : 'pending',
+        retry_count: reauthRequired ? Number(task.retry_count || 0) : retryCount,
+        last_error: message,
         updated_at: new Date().toISOString()
       }).eq('id', task.id);
-      await log(task, 'error', 'Upload failed', { message: error.message, retryCount });
+      await log(task, 'error', 'Upload failed', { message, retryCount, reauthRequired });
     }
   }
 }
@@ -136,11 +148,16 @@ async function pollXTasks() {
         updated_at: new Date().toISOString()
       }).eq('id', task.id);
     } catch (error) {
+      const reauthRequired = ['invalid_grant', 'reauth_required'].includes(error?.code)
+        || /invalid_grant/i.test(error?.message || '');
       const retryCount = Number(task.retry_count || 0) + 1;
+      const message = reauthRequired
+        ? 'X authorization expired or was revoked (invalid_grant). Reconnect the X account in X accounts, then retry this task.'
+        : error.message;
       await table('yt_x_tasks').update({
-        status: retryCount >= 3 ? 'failed' : 'pending',
-        retry_count: retryCount,
-        last_error: error.message,
+        status: reauthRequired || retryCount >= 3 ? 'failed' : 'pending',
+        retry_count: reauthRequired ? Number(task.retry_count || 0) : retryCount,
+        last_error: message,
         updated_at: new Date().toISOString()
       }).eq('id', task.id);
     }

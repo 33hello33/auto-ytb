@@ -101,6 +101,66 @@ export async function resolveGoogleCredentials({ userId, clientRowId = null }) {
   };
 }
 
+export function isInvalidGrant(error) {
+  return error?.response?.data?.error === 'invalid_grant'
+    || error?.code === 'invalid_grant'
+    || /invalid_grant/i.test(error?.message || '');
+}
+
+export async function setConnectionStatus(connection, userId, status) {
+  const now = new Date().toISOString();
+  const { error: connectionError } = await table('yt_oauth_connections')
+    .update({ status, updated_at: now })
+    .eq('id', connection.id)
+    .eq('user_id', userId);
+  if (connectionError) throw connectionError;
+  const { error: accountError } = await table('yt_accounts')
+    .update({ status, updated_at: now })
+    .eq('oauth_connection_id', connection.id)
+    .eq('user_id', userId);
+  if (accountError) throw accountError;
+}
+
+export async function refreshConnection(connection, userId, proxyUrl) {
+  const refreshToken = decryptSecret(connection.encrypted_refresh_token);
+  if (!refreshToken) {
+    await setConnectionStatus(connection, userId, 'reauth_required');
+    const error = new Error('Google authorization must be renewed');
+    error.code = 'reauth_required';
+    throw error;
+  }
+  const googleCredentials = await resolveGoogleCredentials({ userId, clientRowId: connection.oauth_client_id });
+  const client = oauthClient(proxyUrl, googleCredentials);
+  client.setCredentials({ refresh_token: refreshToken });
+  let credentials;
+  try {
+    ({ credentials } = await client.refreshAccessToken());
+  } catch (error) {
+    if (isInvalidGrant(error)) {
+      await setConnectionStatus(connection, userId, 'reauth_required');
+      const reauthError = new Error('Google authorization expired or was revoked');
+      reauthError.code = 'reauth_required';
+      throw reauthError;
+    }
+    throw error;
+  }
+  if (!credentials.access_token) throw new Error('Could not refresh Google authorization');
+  const update = {
+    encrypted_access_token: encryptSecret(credentials.access_token),
+    token_expiry: credentials.expiry_date ? new Date(credentials.expiry_date).toISOString() : null,
+    status: 'connected',
+    updated_at: new Date().toISOString()
+  };
+  if (credentials.refresh_token) {
+    update.encrypted_refresh_token = encryptSecret(credentials.refresh_token);
+  }
+  const { error } = await table('yt_oauth_connections').update(update)
+    .eq('id', connection.id)
+    .eq('user_id', userId);
+  if (error) throw error;
+  return credentials.access_token;
+}
+
 export async function syncChannels(userId, oauth2Client, connectionId, proxyUrl) {
   const youtube = youtubeClient(oauth2Client, proxyUrl);
   const channels = [];

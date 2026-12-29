@@ -1,0 +1,56 @@
+# Render Blueprint for the Node backend (API + scheduler).
+# Deploy: Render Dashboard -> New + -> Blueprint -> select this repository.
+# Secrets (sync: false) are asked once during Blueprint setup and stored in Render,
+# never in this file. The same TOKEN_ENCRYPTION_KEY as the local backend is required
+# so OAuth tokens and saved settings already in Supabase can be decrypted.
+services:
+  - type: web
+    name: auto-ytb-backend
+    runtime: node
+    region: singapore
+    plan: starter # Free web services sleep after 15 min idle and stop the scheduler
+    branch: main
+    rootDir: backend
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    numInstances: 1 # the scheduler runs in-process; one instance avoids duplicate uploads
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: SCHEDULER_ENABLED
+        value: "true"
+      - key: SCHEDULER_INTERVAL_MS
+        value: "30000"
+      - key: LOCAL_AUTH
+        value: "false" # keep false on a public URL; see docs/DEPLOYMENT.md
+      - key: FRONTEND_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: TOKEN_ENCRYPTION_KEY
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REDIRECT_URI
+        sync: false # https://<service>.onrender.com/api/youtube/oauth/callback
+      - key: X_CLIENT_ID
+        sync: false
+      - key: X_CLIENT_SECRET
+        sync: false
+      - key: X_REDIRECT_URI
+        sync: false # https://<service>.onrender.com/api/x/oauth/callback
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET_NAME
+        sync: false
+      - key: R2_REGION
+        value: auto

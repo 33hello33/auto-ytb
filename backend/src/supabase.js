@@ -26,7 +26,17 @@ export async function requireUser(req, res, next) {
     return res.status(401).json({ error: 'Missing bearer token' });
   }
 
-  const { data, error } = await supabase.auth.getUser(token);
+  let authResult;
+  try {
+    authResult = await supabase.auth.getUser(token);
+  } catch {
+    if (localUser) {
+      req.user = localUser;
+      return next();
+    }
+    return res.status(503).json({ error: 'Could not verify the session with Supabase' });
+  }
+  const { data, error } = authResult;
   if (error || !data?.user) {
     if (localUser) {
       req.user = localUser;

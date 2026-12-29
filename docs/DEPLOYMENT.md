@@ -19,8 +19,20 @@ Configure the Node API environment using `backend/.env.example` locally, or set 
 - `FRONTEND_URL`
 - `SCHEDULER_ENABLED=true` on exactly one backend instance
 - `LOCAL_AUTH=true` for the single-user local mode described below
-- `CHROME_PATH` (optional) pointing at Chrome/Chromium for the live browser tab; when unset the backend auto-detects Chrome and Edge
+- `CHROME_PATH` (optional) pointing at Chrome for the Chrome tab and account windows; when unset the backend auto-detects Chrome and Edge
 - `BROWSER_HEADLESS` (optional): defaults to a visible window on Windows/macOS and headless on Linux without a display; set `true` on headless servers
+
+## Render.com (Blueprint)
+
+The repository root contains `render.yaml`, which defines one Node web service (`auto-ytb-backend`, region `singapore`, root directory `backend`, health check `/api/health`) running the API and scheduler in the same process.
+
+1. Push the repository to GitHub.
+2. In Render, choose **New + → Blueprint** and select the repository; Render reads `render.yaml`.
+3. Fill the values marked `sync: false` during setup (the same values as `backend/.env`). Keep `TOKEN_ENCRYPTION_KEY` identical to the local backend so existing OAuth tokens and saved settings in Supabase still decrypt.
+4. Set `GOOGLE_REDIRECT_URI` and `X_REDIRECT_URI` to the service's `https://<service>.onrender.com/api/...` callback URLs and add those URLs to the Google Cloud OAuth client and X app settings.
+5. Keep `LOCAL_AUTH=false` on a public Render URL. To keep the UI local while the scheduler runs 24/7 on Render, set `SCHEDULER_ENABLED=false` on the local backend and leave the scheduler enabled only on Render.
+6. Use at least the **Starter** plan: Render free web services sleep after 15 minutes without traffic, which stops the in-process scheduler and delays scheduled tasks. Keep one instance (`numInstances: 1`) so tasks are not uploaded twice.
+7. The default Render Node runtime has no Chrome/Chromium, so the Chrome tab and **Mở Chrome** are unavailable there; YouTube uploads and X API posting still work.
 
 ## Single-user local mode
 
@@ -69,28 +81,26 @@ Optionally set `SETTINGS_ADMIN_EMAILS` to a comma-separated allowlist; when it i
 
 After adding a YouTube account, use **Sync stats** on the Accounts page to fetch video statistics and comments for that channel; the Dashboard reads them from `/api/stats`. The Dashboard's **Sync tất cả kênh** button (`POST /api/accounts/sync-all`) syncs every channel sequentially and lists per-channel failures and warnings. Channels authorized before the `youtube.force-ssl` scope was added skip comment fetching and return a warning; reconnect them from Accounts to grant comment access.
 
-## Live Chromium (Google/Gmail)
+## Chrome (Google/Gmail)
 
-The **Chromium** tab runs a real Chrome/Chromium instance on the backend machine and streams it to the browser over a WebSocket. It is intended for manual work such as signing in to a Google account, creating a Gmail account, or completing phone/email verification.
+The **Chrome** tab opens normal Chrome windows on the backend machine using persistent profiles and their assigned proxies. It is intended for manual work such as signing in to a Google account, creating a Gmail account, or completing phone/email verification.
 
 - Profiles persist cookies and logins in `backend/.browser-profiles/<user>/<profile-key>`.
 - Assign a proxy (HTTP, HTTPS, or SOCKS5) to a profile to route the whole browser through it. With credentials, the backend answers the proxy authentication challenge automatically.
-- `BROWSER_HEADLESS=true` hides the desktop window; the default is a visible Chrome window on desktop OSes, which is less likely to be rejected by Google sign-in.
-- Stop a session from the tab when finished; the profile folder remains for next time.
-- Chrome is started as a normal browser process and the backend attaches over the DevTools protocol (`--remote-debugging-port`) instead of using `puppeteer.launch()`. Google rejects sign-in from launcher-started browsers with "This browser or app may not be secure"; a plain launch avoids those automation switches. `puppeteer-extra`'s stealth plugin still masks `navigator.webdriver` and other markers.
+- Close the Chrome window when finished; the profile folder remains for next time.
+- Chrome is started as a normal visible browser process without automation switches, so `navigator.webdriver` stays false and no live view is opened.
+- When the proxy has a country set, the backend aligns Chrome's language (`--lang` / `--accept-lang`) and timezone with that country so the clock and locale match the exit IP. Timezone is applied through a silent local DevTools connection for the initial page and newly opened tabs; no live view or automation flags are used.
+- When a proxy is assigned, target hostnames are resolved at the proxy: HTTP(S) proxies receive the hostname in `CONNECT`, and the SOCKS5 bridge resolves remotely, so Chrome never performs a local lookup. WebRTC is limited to proxied UDP (`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`), QUIC and Chrome sync are disabled, and HTTP(S)/SOCKS5 credentials are terminated by the local bridge in `backend/src/proxyBridge.js`, so Chrome never receives them.
 - If a sign-in is still rejected, close the Chrome window for that profile, try a different proxy exit IP, and retry. Google can also reject a profile based on the proxy IP or repeated failed attempts, which the app cannot override.
-- When a proxy is assigned, target hostnames are resolved at the proxy: HTTP(S) proxies receive the hostname in `CONNECT`, and the SOCKS5 bridge resolves remotely, so Chrome never performs a local lookup. WebRTC is limited to proxied UDP (`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`), so the real IP does not leak. `--host-resolver-rules` is deliberately not used because Chrome shows an "unsupported command-line flag" infobar for it, which also makes Google sign-in more likely to be rejected. HTTP(S) and SOCKS5 credentials are terminated by the local bridge in `backend/src/proxyBridge.js`, so Chrome never receives them.
-- When the proxy has a country set, the profile's timezone is aligned with that country so the clock matches the exit IP.
-- The live browser is powerful: anyone who can reach the API can drive it. Keep `LOCAL_AUTH` on a trusted machine only and never expose the backend publicly without authentication.
 
 ## Account table
 
-The **Bảng tài khoản** tab lists every YouTube channel and X account in one table: nick, email, phone, die flag, date added, published post count, and a **Mở Chromium** button.
+The **Bảng tài khoản** tab lists every YouTube channel and X account in one table: nick, email, phone, die flag, date added, published post count, and a **Mở Chrome** button.
 
 - Email and phone save inline (blur or Enter). Google sign-in fills the email for newly connected channels; existing rows can be edited.
-- **Die** marks an account as unusable. The Chromium button refuses to open a dead account until the flag is cleared.
+- **Die** marks an account as unusable. The Chrome button refuses to open a dead account until the flag is cleared.
 - Published counts come from completed YouTube upload tasks and completed X post tasks.
-- **Mở Chromium** reuses the account's persistent profile (`yt-<channel_id>` / `x-<handle>`) with its assigned proxy and opens the Chromium tab attached to that session.
+- **Mở Chrome** reuses the account's persistent profile (`yt-<channel_id>` / `x-<handle>`) with its assigned proxy and opens a normal Chrome window.
 - Apply migration `015` before using this tab.
 
 ## YouTube uploads
@@ -130,4 +140,4 @@ Apply migrations `011`, `012`, and `013` before using these tabs.
 - Keep service-role, Google OAuth, token encryption, and R2 credentials in Node backend secrets, never in the frontend.
 - Run migrations before enabling traffic.
 - Migration `008` unschedules the Supabase upload cron. Do not deploy the legacy Edge `api` or `upload-worker`; run one Node scheduler instance to avoid duplicate uploads.
-- Proxies can be HTTP, HTTPS, or SOCKS5. YouTube channels use the assigned proxy for backend YouTube API/token-refresh/upload calls; browser Google sign-in and the initial OAuth callback are direct. The Chromium tab and X API posting also use their assigned proxies.
+- Proxies can be HTTP, HTTPS, or SOCKS5. YouTube channels use the assigned proxy for backend YouTube API/token-refresh/upload calls; browser Google sign-in and the initial OAuth callback are direct. The Chrome tab, account Chrome windows, and X API posting also use their assigned proxies.

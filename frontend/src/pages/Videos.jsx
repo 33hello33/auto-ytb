@@ -25,7 +25,12 @@ export default function Videos() {
     try {
       const video = await api('/api/videos', { method: 'POST', body: JSON.stringify({ ...form, fileName: file.name, fileSize: file.size, mimeType: file.type, tags: form.tags.split(',').map(x => x.trim()).filter(Boolean) }) });
       const { url } = await api(`/api/videos/${video.id}/upload-url`, { method: 'POST' });
-      const upload = await fetch(url, { method: 'PUT', headers: { 'Content-Type': file.type }, body: file });
+      let upload;
+      try {
+        upload = await fetch(url, { method: 'PUT', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file });
+      } catch {
+        throw new Error('Could not reach video storage (R2). Check that the R2 bucket CORS settings allow PUT requests from this website.');
+      }
       if (!upload.ok) throw new Error(`Storage upload failed (${upload.status}). Check the R2 bucket CORS settings.`);
       setForm({ title: '', description: '', fileName: '', fileSize: 0, mimeType: 'video/mp4', tags: '', categoryId: '22' }); setFile(null); await load();
       setMessage('Video uploaded to storage.');
